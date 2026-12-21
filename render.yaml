@@ -10,10 +10,21 @@ services:
     healthCheckPath: /api/health
     autoDeploy: true
     envVars:
+      # one document at a time: two concurrent OCR jobs measured 567 MB peak (over the 512 MB limit)
       - key: EXAMFORGE_WORKERS
         value: "1"
       - key: EXAMFORGE_OCR_DET_SIDE
         value: "1280"
+      # memory guard: refuse the next OCR page above 80% of this (cgroup limit is used when this is unset)
+      - key: EXAMFORGE_MEMORY_LIMIT_MB
+        value: "512"
+      # the free plan has 0.1 CPU: one OCR page costs ~10-20 CPU-seconds, so keep scanned uploads small
+      - key: EXAMFORGE_MAX_OCR_PAGES
+        value: "5"
+      - key: EXAMFORGE_MAX_PDF_PAGES
+        value: "60"
+      - key: EXAMFORGE_MAX_PROCESS_SECONDS
+        value: "300"
     # disk:
     #   name: exam-data
     #   mountPath: /data

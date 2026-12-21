@@ -17,6 +17,7 @@ QuestionType = Literal[
     "mcq_multi",
     "true_false",
     "fill_blank",
+    "numerical",
     "short_answer",
     "long_answer",
     "match_following",
@@ -29,7 +30,7 @@ QuestionType = Literal[
 QUESTION_TYPES: list[str] = list(QuestionType.__args__)  # type: ignore[attr-defined]
 
 # Types that can be scored automatically when an answer key is present.
-OBJECTIVE_TYPES = {"mcq_single", "mcq_multi", "true_false", "assertion_reason", "match_following", "fill_blank"}
+OBJECTIVE_TYPES = {"mcq_single", "mcq_multi", "true_false", "assertion_reason", "match_following", "fill_blank", "numerical"}
 
 # Where the answer key came from. The system never fabricates an answer:
 #   extracted          - read directly from the source document
@@ -142,6 +143,24 @@ class Passage(BaseModel):
     assets: list[Asset] = Field(default_factory=list)
 
 
+class ExamMetadata(BaseModel):
+    """Document information that is not a question (paper header, form fields)."""
+
+    subtitle: str = ""  # e.g. "Practice Assessment", "Half-yearly examination 2024"
+    fields: dict[str, str] = Field(default_factory=dict)  # other "Label: value" header lines (paper code, date, ...)
+    candidate_fields: list[str] = Field(default_factory=list)  # blanks for the candidate, e.g. "Candidate name"
+    header_lines: list[str] = Field(default_factory=list)  # other header text that is not an instruction
+
+
+class TeacherMaterial(BaseModel):
+    """Teacher-only content found in the source. Never part of a generated student paper."""
+
+    kind: Literal["answer_key", "marking_note", "teacher_note"] = "teacher_note"
+    title: str = ""
+    text: str = ""  # sanitized rich text
+    locator: str = ""
+
+
 class NegativeMarking(BaseModel):
     enabled: bool = False
     per_wrong: float = 0.25  # marks deducted per wrong objective answer
@@ -175,7 +194,12 @@ class ImportReport(BaseModel):
     pages: Optional[int] = None
     ocr_used: bool = False
     ocr_engine: str = ""
+    ocr_pages: int = 0
     stages: list[ExtractionStage] = Field(default_factory=list)
+    # how every source block was classified (institution, instructions, section heading, question, ...)
+    content_counts: dict[str, int] = Field(default_factory=dict)
+    content_map: list[dict[str, Any]] = Field(default_factory=list)
+    processing: dict[str, Any] = Field(default_factory=dict)  # duration, peak memory, pages
     warnings: list[str] = Field(default_factory=list)
     unrecognised: list[str] = Field(default_factory=list)  # content that could not be placed
     stats: dict[str, Any] = Field(default_factory=dict)
@@ -186,14 +210,19 @@ class ImportReport(BaseModel):
 class Exam(BaseModel):
     id: str = Field(default_factory=lambda: new_id("exam"))
     title: str = "Untitled examination"
+    institution: str = ""
     subject: str = ""
+    academic_level: str = ""  # class / grade / standard / semester
     instructions: str = ""
     duration_minutes: int = 60
     total_marks: Optional[float] = None  # teacher-declared; computed total is derived
     languages: list[str] = Field(default_factory=lambda: ["en"])
+    metadata: ExamMetadata = Field(default_factory=ExamMetadata)
     sections: list[Section] = Field(default_factory=list)
     passages: list[Passage] = Field(default_factory=list)
     questions: list[Question] = Field(default_factory=list)
+    # teacher-only material from the source (answer-key tables, marking notes); never sent to students
+    teacher_material: list[TeacherMaterial] = Field(default_factory=list)
     settings: ExamSettings = Field(default_factory=ExamSettings)
     import_report: Optional[ImportReport] = None
     created_at: str = Field(default_factory=now_iso)
@@ -205,17 +234,24 @@ class ImportResult(BaseModel):
     """What a format-specific importer hands to the common pipeline."""
 
     title: str = ""
+    institution: str = ""
     subject: str = ""
+    academic_level: str = ""
     instructions: str = ""
     duration_minutes: Optional[int] = None
     total_marks: Optional[float] = None
     languages: list[str] = Field(default_factory=lambda: ["en"])
+    metadata: ExamMetadata = Field(default_factory=ExamMetadata)
     sections: list[Section] = Field(default_factory=list)
     passages: list[Passage] = Field(default_factory=list)
     questions: list[Question] = Field(default_factory=list)
+    teacher_material: list[TeacherMaterial] = Field(default_factory=list)
+    content_counts: dict[str, int] = Field(default_factory=dict)
+    content_map: list[dict[str, Any]] = Field(default_factory=list)
     strategy: str = ""
     pages: Optional[int] = None
     ocr_used: bool = False
     ocr_engine: str = ""
+    ocr_pages: int = 0
     warnings: list[str] = Field(default_factory=list)
     unrecognised: list[str] = Field(default_factory=list)

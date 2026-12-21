@@ -67,7 +67,9 @@ def generate(exam: Exam) -> dict:
     used_secs = {q.section_id for q in pool}
     used_psg = {q.passage_id for q in pool}
     paper = {
+        # candidate-facing header only: teacher_material, metadata.candidate_fields and answers are never copied here
         "paper_id": paper_id, "exam_id": exam.id, "title": exam.title, "subject": exam.subject, "instructions": exam.instructions,
+        "institution": exam.institution, "academic_level": exam.academic_level,
         "duration_minutes": exam.duration_minutes, "languages": exam.languages,
         "default_language": s.default_language, "allow_language_switch": s.allow_language_switch,
         "total_marks": sum(q["marks"] for q in questions),
@@ -89,6 +91,35 @@ def _norm(t: str) -> str:
     t = unicodedata.normalize("NFKC", to_plain(t)).lower()
     t = re.sub(r"[\s\u200b]+", " ", t)
     return re.sub(r"[^\w\s+\-−.]", "", t).strip(" .")
+
+
+_NUM = re.compile(r"[-+−]?\d+(?:[.,]\d+)?(?:\s*[x×]\s*10\s*\^?\s*[-+−]?\d+|[eE][-+]?\d+)?")
+
+
+def _number(t: str):
+    """First number in a response such as '3 A', '3.0A', '2.5 x 10^-3'."""
+    s = unicodedata.normalize("NFKC", to_plain(str(t or "")))
+    m = _NUM.search(s)
+    if not m:
+        return None
+    tok = m.group(0).replace("−", "-").replace(",", ".").replace(" ", "")
+    e = re.search(r"[x×]10\^?([-+]?\d+)$", tok)
+    try:
+        if e:
+            return float(tok[: e.start()]) * 10 ** int(e.group(1))
+        return float(tok)
+    except ValueError:
+        return None
+
+
+def _final_number(key_text: str):
+    """The final value of a key such as 'I = V/R = 12/4 = 3 A' (the part after the last '=')."""
+    s = unicodedata.normalize("NFKC", to_plain(str(key_text or "")))
+    return _number(s.rsplit("=", 1)[-1])
+
+
+def _close(a: float, b: float) -> bool:
+    return abs(a - b) <= max(1e-9, 0.01 * abs(b))
 
 
 def grade(paper_id: str, responses: dict, started_at: str | None = None, time_taken_s: int | None = None) -> dict:
@@ -152,6 +183,16 @@ def grade(paper_id: str, responses: dict, started_at: str | None = None, time_ta
                 status = "pending_manual"
                 d["reason"] = "did not match the key exactly; teacher to check"
                 d["model_answer"] = ans.get("text")
+        elif t == "numerical":
+            final = resp.get("answer", "") if isinstance(resp, dict) else str(resp)
+            got, want = _number(final), [n for n in (_final_number(a) for a in ans.get("text", [])) if n is not None]
+            if got is not None and any(_close(got, w) for w in want):
+                status = "correct"
+            else:
+                # a different value may still earn method marks: never auto-fail a worked answer
+                status = "pending_manual"
+                d["reason"] = "final value does not match the key; teacher to check the working" if got is not None else "no numeric value found; teacher to check"
+                d["model_answer"] = ans.get("text")
         if status == "correct":
             d["awarded"] = marks
         elif status == "incorrect" and neg.get("enabled"):
@@ -183,6 +224,6 @@ def _correct_view(q: dict, k: dict):
         return a["option_ids"]
     if q["type"] == "match_following" and not q["options"]:
         return a.get("pairs")
-    if q["type"] == "fill_blank":
+    if q["type"] in ("fill_blank", "numerical"):
         return a.get("text")
     return a.get("option_ids")

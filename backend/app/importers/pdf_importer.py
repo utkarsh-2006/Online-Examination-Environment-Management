@@ -8,9 +8,23 @@ images attach to the question they appear in.
 Scanned pages (no text layer, mostly image): rendered at 200 dpi and OCR'd; each
 line keeps its OCR confidence so low-confidence questions are flagged for
 review. Every block keeps its page number.
+
+Resource rules (the demo runs on a 512 MB / 0.15 CPU host):
+  * Table detection uses PyMuPDF's line-based finder only. PyMuPDF >= 2.x, by
+    default, first runs an ONNX layout network (pymupdf-layout) on every page;
+    that path crashed the process with a native access violation (exit 139 /
+    SIGSEGV on Render) and costs a lot of memory, so it is always disabled.
+    The finder only runs on pages that actually draw ruling lines.
+  * Pages are processed one at a time; page images exist only while one page
+    is being OCR'd. Page count, OCR page count and process memory are bounded
+    (see the EXAMFORGE_* settings below); exceeding a limit stops with a clear
+    message instead of letting the host kill the server.
 """
 from __future__ import annotations
 
+import gc
+import inspect
+import os
 import re
 import statistics
 from collections import Counter
@@ -21,12 +35,46 @@ import pymupdf as fitz  # PyMuPDF
 
 from ..richtext import escape, sanitize, to_plain
 from ..schema import ImportResult
+from .. import resources
 from . import ocr
 from .assets import AssetStore
 from .blocks import Block
 from .segmenter import ANSWER_KEY_HEADING, SECTION_HEADING, SECTION_TYPE_HINTS, segment
 
 PAGE_NO = re.compile(r"^\s*(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?\s*$|^\s*[-–]\s*\d{1,4}\s*[-–]\s*$", re.I)
+
+MAX_PAGES = int(os.environ.get("EXAMFORGE_MAX_PDF_PAGES") or "80")
+MAX_OCR_PAGES = int(os.environ.get("EXAMFORGE_MAX_OCR_PAGES") or "25")
+OCR_DPI = int(os.environ.get("EXAMFORGE_OCR_DPI") or "200")
+
+try:
+    import pymupdf.table as _pymupdf_table
+except ImportError:  # pragma: no cover - very old PyMuPDF
+    _pymupdf_table = None
+# PyMuPDF 2.x: never let find_tables call the ONNX layout model (older versions have no such step)
+_FIND_TABLES_KW = ({"use_layout": False}
+                   if _pymupdf_table is not None and "use_layout" in inspect.signature(_pymupdf_table.find_tables).parameters else {})
+
+PdfLimitError = resources.ResourceLimitError
+
+
+def _has_rulings(page) -> bool:
+    """True when the page draws enough horizontal/vertical lines or rectangles to form a table grid."""
+    try:
+        n = 0
+        for d in page.get_drawings():
+            for it in d.get("items", ()):
+                if it[0] == "re":
+                    n += 2
+                elif it[0] == "l":
+                    p1, p2 = it[1], it[2]
+                    if abs(p1.x - p2.x) < 1.5 or abs(p1.y - p2.y) < 1.5:
+                        n += 1
+                if n >= 4:
+                    return True
+        return False
+    except Exception:
+        return True  # cannot tell: let the (line-based) finder decide
 
 
 @dataclass
@@ -64,6 +112,67 @@ def _span_rich(span: dict, line_size: float, baseline: float) -> str:
     if flags & 16 or "bold" in span.get("font", "").lower():
         t = f"<b>{t}</b>"
     return t
+
+
+def _cell_text(page, rect) -> str:
+    """Text inside `rect`, as visual lines read left to right.
+
+    Spans in another font (a "−" set in a fallback font, a symbol) are often
+    separate lines in the text layer; joining by block order would move them
+    to the end ("ε = N × ΔΦ/Δt … sign −"). Spans are grouped by vertical overlap
+    and sorted by x instead."""
+    spans = []
+    d = page.get_text("dict", clip=rect, flags=fitz.TEXTFLAGS_TEXT)
+    for blk in d.get("blocks", []):
+        for ln in blk.get("lines", []):
+            for s in ln.get("spans", []):
+                if s["text"].strip():
+                    spans.append((fitz.Rect(s["bbox"]), s["text"]))
+    rows: list[list] = []  # [y0, y1, [(x0, text)]]
+    for r, t in sorted(spans, key=lambda x: (x[0].y0, x[0].x0)):
+        mid = (r.y0 + r.y1) / 2
+        for row in rows:
+            if row[0] <= mid <= row[1]:
+                row[2].append((r.x0, r.x1, t))
+                row[0], row[1] = min(row[0], r.y0), max(row[1], r.y1)
+                break
+        else:
+            rows.append([r.y0, r.y1, [(r.x0, r.x1, t)]])
+    lines = []
+    for _, _, parts in rows:
+        parts.sort()
+        text, prev_x1 = "", None
+        for x0, x1, t in parts:
+            if prev_x1 is not None and x0 - prev_x1 > 1.5 and not text.endswith(" ") and not t.startswith(" "):
+                text += " "
+            text += t
+            prev_x1 = x1
+        lines.append(text.strip())
+    return "\n".join(lines).strip()
+
+
+def _table_rows(page, t) -> list[list[str]]:
+    """Cell text read from the page's text layer by cell rectangle.
+
+    The table finder's own extract() orders characters one by one, which breaks
+    ligature glyphs ("flux" came out as "ful x", "difference" as "difef rence");
+    reading each cell rectangle with get_text keeps the text layer's order."""
+    fallback = t.extract()
+    out: list[list[str]] = []
+    try:
+        for r_i, row in enumerate(t.rows):
+            cells = []
+            for c_i, bbox in enumerate(row.cells):
+                txt = ""
+                if bbox is not None:
+                    txt = _cell_text(page, fitz.Rect(bbox))
+                if not txt and r_i < len(fallback) and c_i < len(fallback[r_i]):
+                    txt = fallback[r_i][c_i] or ""
+                cells.append(txt)
+            out.append(cells)
+        return out
+    except Exception:
+        return fallback
 
 
 def _page_lines(page) -> list[Item]:
@@ -157,11 +266,25 @@ def import_pdf(data: bytes, filename: str, assets: AssetStore, progress=None) ->
         raise ValueError("The PDF is password-protected. Remove the password and upload again.")
     if doc.page_count == 0:
         raise ValueError("The PDF has no pages.")
+    if doc.page_count > MAX_PAGES:
+        n = doc.page_count
+        doc.close()
+        raise PdfLimitError(f"The PDF has {n} pages; this server accepts up to {MAX_PAGES} pages per document. "
+                            "Split the paper into smaller files and upload them together.", "page_limit")
+    try:
+        return _import_open_pdf(doc, filename, assets, progress)
+    finally:
+        if not doc.is_closed:
+            doc.close()
+
+
+def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> ImportResult:
 
     warnings: list[str] = []
     pages: list[tuple[int, float, float, list[Item]]] = []
     ocr_pages: list[int] = []
     ocr_failed: list[int] = []
+    ocr_skipped: list[int] = []
     tables_found = 0
     engine = None
 
@@ -170,6 +293,7 @@ def import_pdf(data: bytes, filename: str, assets: AssetStore, progress=None) ->
         W, H = page.rect.width, page.rect.height
         if progress:
             progress(f"Reading page {pno + 1} of {doc.page_count}")
+        resources.check_deadline(f"page {pno + 1}")
         text_len = len(page.get_text().strip())
         img_infos = page.get_image_info(xrefs=True)
         page_area = W * H
@@ -183,16 +307,29 @@ def import_pdf(data: bytes, filename: str, assets: AssetStore, progress=None) ->
                 ocr_failed.append(pno + 1)
                 pages.append((pno + 1, W, H, items))
                 continue
+            if len(ocr_pages) >= MAX_OCR_PAGES:
+                ocr_skipped.append(pno + 1)
+                pages.append((pno + 1, W, H, items))
+                continue
+            # stop before the host's memory limit is hit, rather than being killed mid-page
+            resources.check_memory(f"OCR of page {pno + 1}")
             if progress:
-                progress(f"OCR on scanned page {pno + 1} ({engine})")
-            zoom = 200 / 72
+                progress(f"Running OCR on scanned page {pno + 1} of {doc.page_count} ({engine})")
+            zoom = OCR_DPI / 72
             pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csGRAY)
+            png = pix.tobytes("png")
+            pix = None  # release the raw page image before OCR allocates its own buffers
             try:
-                lines = ocr.ocr_png(pix.tobytes("png"))
+                lines = ocr.ocr_png(png)
+            except MemoryError:
+                raise PdfLimitError(f"Not enough memory to run OCR on page {pno + 1}. Upload fewer scanned pages at a time.", "ocr_memory")
             except Exception as e:
                 warnings.append(f"OCR failed on page {pno + 1}: {e}")
                 ocr_failed.append(pno + 1)
                 lines = []
+            finally:
+                png = None
+                gc.collect()
             hs = [l.y1 - l.y0 for l in lines] or [12]
             med_h = statistics.median(hs)
             for l in lines:
@@ -201,11 +338,11 @@ def import_pdf(data: bytes, filename: str, assets: AssetStore, progress=None) ->
             ocr_pages.append(pno + 1)
         else:
             items = _page_lines(page)
-            # tables
+            # tables (line-based only; skipped on pages without ruling lines)
             try:
-                tabs = page.find_tables()
-                for t in tabs.tables:
-                    rows = t.extract()
+                tabs = page.find_tables(**_FIND_TABLES_KW) if _has_rulings(page) else None
+                for t in (tabs.tables if tabs else []):
+                    rows = _table_rows(page, t)
                     if len(rows) < 2 or max(len(r) for r in rows) < 2:
                         continue
                     x0, y0, x1, y1 = t.bbox
@@ -272,11 +409,15 @@ def import_pdf(data: bytes, filename: str, assets: AssetStore, progress=None) ->
             blocks.append(Block(kind="heading" if is_heading else "para", text=sanitize(it.rich), plain=to_plain(it.rich),
                                 page=pno, locator=f"page {pno}", ocr_confidence=it.conf, emphasis=it.bold))
 
+    page_count = doc.page_count
+    doc.close()
+    if progress:
+        progress("Identifying questions, instructions and answer keys")
     res = segment(blocks, filename, "pdf")
-    res.pages = doc.page_count
+    res.pages = page_count
     res.ocr_used = bool(ocr_pages)
     res.ocr_engine = engine or ""
-    strat = ["PyMuPDF text layer (spans → rows, column-aware ordering, find_tables, image placement)"]
+    strat = ["PyMuPDF text layer (spans → rows, column-aware ordering, line-based table detection, image placement)"]
     if ocr_pages:
         strat.append(f"OCR via {engine} on page(s) {', '.join(map(str, ocr_pages))}")
     res.strategy = " + ".join(strat) + " → common segmenter"
@@ -285,6 +426,11 @@ def import_pdf(data: bytes, filename: str, assets: AssetStore, progress=None) ->
     if ocr_failed:
         warnings.append(f"Page(s) {', '.join(map(str, ocr_failed))} appear to be scanned but no OCR engine was available; their content is missing.")
         res.unrecognised.append(f"Unread scanned page(s): {', '.join(map(str, ocr_failed))}")
+    if ocr_skipped:
+        warnings.append(f"OCR limit reached ({MAX_OCR_PAGES} scanned pages per document): page(s) {', '.join(map(str, ocr_skipped))} "
+                        "were not read. Upload the remaining pages as a separate file.")
+        res.unrecognised.append(f"Scanned page(s) not read because of the OCR page limit: {', '.join(map(str, ocr_skipped))}")
+    res.ocr_pages = len(ocr_pages)
     if removed:
         warnings.append(f"{removed} header/footer/page-number line(s) removed.")
     if tables_found:

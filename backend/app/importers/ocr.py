@@ -44,12 +44,34 @@ def _tesseract():
 DET_SIDE = int(os.environ.get("EXAMFORGE_OCR_DET_SIDE") or "1280")
 
 
+# onnxruntime starts one compute thread per visible core by default. A container
+# that is granted a fraction of a CPU still "sees" every host core, so the threads
+# only contend and each adds scratch memory. EXAMFORGE_OCR_THREADS bounds them
+# (0 = onnxruntime default).
+OCR_THREADS = int(os.environ.get("EXAMFORGE_OCR_THREADS") or "0")
+
+
 @lru_cache(maxsize=1)
 def _rapid():
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
     except Exception:
         return None
+    if OCR_THREADS > 0:
+        try:
+            import rapidocr_onnxruntime.utils as _ru
+
+            _base = _ru.SessionOptions
+
+            def _bounded_options():
+                o = _base()
+                o.intra_op_num_threads = OCR_THREADS
+                o.inter_op_num_threads = 1
+                return o
+
+            _ru.SessionOptions = _bounded_options  # used by RapidOCR's OrtInferSession
+        except Exception:
+            pass
     try:
         return RapidOCR(det_limit_side_len=DET_SIDE, det_limit_type="max", det_model_path=None)
     except Exception:
@@ -57,6 +79,18 @@ def _rapid():
             return RapidOCR()
         except Exception:
             return None
+
+
+def engine_available() -> Optional[str]:
+    """Which engine would be used, without loading any model (cheap; for the health check)."""
+    import importlib.util
+    import shutil
+
+    if shutil.which("tesseract") and importlib.util.find_spec("pytesseract"):
+        return "tesseract"
+    if importlib.util.find_spec("rapidocr_onnxruntime"):
+        return "rapidocr (onnxruntime)" + ("" if _rapid.cache_info().currsize else ", not loaded yet")
+    return None
 
 
 def engine_name() -> Optional[str]:

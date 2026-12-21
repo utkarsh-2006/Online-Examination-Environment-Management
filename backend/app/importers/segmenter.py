@@ -3,8 +3,18 @@
 Turns an ordered stream of `Block`s (from PDF, DOCX, Markdown or conventional
 HTML) into sections, passages, questions, options and answer keys.
 
+Every block is classified before it can become part of a question:
+  institution / exam title / subtitle / exam metadata / candidate field /
+  instructions / section heading / section instructions / question /
+  option / answer line / expected answer / explanation / response area /
+  answer-key heading / answer-key entry / teacher note / image / unrecognised.
+The classification of each block is recorded (`content_map`) so the import
+report shows why something did or did not become a question.
+
 Design rules:
   * Deterministic pattern-based extraction; no AI, no network.
+  * A numbered line is a question only in question context: numbered lines in
+    the instructions, the paper header or the answer key are not questions.
   * Never invent an answer: answers come only from explicit source evidence
     (an answer line, an answer-key section, a checked task box, a marker such
     as a tick) and are labelled with where they came from.
@@ -18,12 +28,12 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ..richtext import escape, norm_space, sanitize, to_plain
-from ..schema import Answer, Asset, ImportResult, MatchSpec, Option, Passage, Question, Section, SourceRef
+from ..schema import Answer, Asset, ImportResult, MatchSpec, Option, Passage, Question, Section, SourceRef, TeacherMaterial
 from .blocks import Block
 
 # ----------------------------------------------------------------- patterns --
 Q_START = re.compile(
-    r"^\s*(?:(?:Q(?:uestion)?|Qn|Ques)\s*\.?\s*(?:No\.?\s*)?(\d{1,3})\s*[.):\]\-–]?\s+"  # Q1 / Q.1 / Question 1
+    r"^\s*(?:(?:Q(?:uestion)?|Qn|Ques)\s*\.?\s*(?:No\.?\s*)?(\d{1,3})\s*[.):\]\-–—]?\s+"  # Q1 / Q.1 / Question 1
     r"|(\d{1,3})\s*[.)\]]\s+"  # 1. / 1) / 1]
     r"|\((\d{1,3})\)\s+)"  # (1)
     r"(\S.*)$",
@@ -31,12 +41,57 @@ Q_START = re.compile(
 )
 OPT_START = re.compile(r"^\s*(?:\(([A-Ha-h])\)|\[([A-Ha-h])\]|([A-Ha-h])[.)])\s*(\S.*)$", re.S)
 INLINE_OPT = re.compile(r"(?:(?<=\s)|^)(?:\(([a-hA-H])\)|([a-hA-H])\))\s+")
-ANSWER_LINE = re.compile(r"^\s*(?:correct\s+)?(?:ans(?:wer)?s?|key)\s*(?:\(s\))?\s*[:.\-–=)]\s*(.+)$", re.I | re.S)
+ANSWER_LINE = re.compile(r"^\s*(?:correct\s+|right\s+)?(?:ans(?:wer)?s?|key)\s*(?:\(s\))?\s*[:.\-–=)]\s*(.+)$", re.I | re.S)
+EXPECTED_LINE = re.compile(r"^\s*(?:expected|model|sample|suggested)\s+(?:answer|response|solution)s?\s*[:.\-–=]\s*(.+)$", re.I | re.S)
 EXPLANATION_LINE = re.compile(r"^\s*(?:explanation|solution|hint|rationale)\s*[:.\-–]\s*(.*)$", re.I | re.S)
+# answer space printed for the candidate: "Answer: ______", "Working: ......", a line of underscores,
+# or a response template such as "Answer: True / False". These are not answers.
+RESPONSE_AREA = re.compile(r"^\s*(?:(?:answer|working|solution|rough\s+work|space\s+for\s+working|response)\s*[:.\-–]?\s*)?[_.…\s]{6,}$", re.I)
+ANSWER_TEMPLATE = re.compile(r"^\s*(?:true\s*(?:/|or)\s*false|t\s*/\s*f|yes\s*(?:/|or)\s*no)\s*\.?$", re.I)
+# "[2 marks | Select all that apply]" / "(1 mark)" at the start or end of a question
+MARKS_TAG = re.compile(r"[\[(]\s*(\d+(?:\.\d+)?)\s*(?:marks?|mks?|m)\b\.?\s*(?:[|,;:—–\-]\s*([^\])\[(]{1,48}?))?\s*[\])]", re.I)
+# header of a heading-style question: "Question 6 — 2 marks — Multiple select"
+QHEAD_META = re.compile(r"^[\s—–\-:|.]*(?:(\d+(?:\.\d+)?)\s*marks?\b)?\s*(?:[—–\-|:,]\s*(.{1,48}))?\s*$", re.I)
 ASSERTION_LINE = re.compile(r"^\s*assertion\s*(?:\(\s*A\s*\))?\s*[:.\-–]\s*(.*)$", re.I | re.S)
 REASON_LINE = re.compile(r"^\s*reason\s*(?:\(\s*R\s*\))?\s*[:.\-–]\s*(.*)$", re.I | re.S)
 ANSWER_KEY_HEADING = re.compile(
     r"^\s*(?:answer\s*key|answers?|key\s+to\s+answers|answer\s+sheet|solutions?|marking\s+scheme)\s*(?:\(.*\))?\s*[:.]?\s*$", re.I
+)
+# headings that open teacher-only material: "TEACHER ANSWER KEY — DO NOT DISPLAY TO CANDIDATES",
+# "Teacher reference / not for candidate display", "Marking scheme", "Answers"
+TEACHER_HEADING = re.compile(
+    r"\banswer[\s-]*keys?\b|\bmarking\s+(?:scheme|guide|key)\b|\bkey\s+to\s+answers\b|\banswers?\s+(?:and|&)\s+solutions?\b"
+    r"|\bteacher'?s?\s+(?:reference|copy|key|answers?|notes?|use|only|material)\b|\bfor\s+teachers?\s+only\b"
+    r"|\bnot\s+for\s+(?:the\s+)?(?:candidates?|students?|learners?)\b"
+    r"|\bdo\s+not\s+(?:display|show|distribute|give)\b.{0,20}\b(?:candidates?|students?|learners?)\b",
+    re.I,
+)
+INSTITUTION = re.compile(
+    r"\b(?:college|school|university|universit[ée]|institute|institution|academy|vidyalaya[m]?|polytechnic|matriculation"
+    r"|higher\s+secondary|public\s+school|board\s+of|department\s+of|faculty\s+of|council\s+of|kendriya|campus)\b",
+    re.I,
+)
+# "Label: value" pairs found in the paper header (also colon-less "SUBJECT Physics LEVEL Grade 12")
+META_LABELS = [
+    ("subject", r"subject(?:\s+name)?|course(?:\s+name)?"),
+    ("academic_level", r"level|class|grade|standard|std\.?|semester|programme|program|year\s+of\s+study"),
+    ("duration", r"duration|time\s+allowed|time\s+allotted|time"),
+    ("total_marks", r"max(?:imum)?\.?\s+marks?|total\s+marks?|full\s+marks?|marks"),
+    ("institution", r"institution|school|college|university|centre|center"),
+    ("candidate", r"candidate(?:'s)?\s+(?:name|id|number|no\.?)|student(?:'s)?\s+(?:name|id|number|no\.?)|name\s+of\s+(?:the\s+)?candidate"
+                  r"|roll\s*(?:no\.?|number)|register\s*(?:no\.?|number)|reg\.?\s*no\.?|admission\s*(?:no\.?|number)|signature(?:\s+of\s+\w+)?|name"),
+    ("field", r"date|paper\s+code|course\s+code|subject\s+code|exam(?:ination)?\s+code|set|series|version|session|term|exam(?:ination)?|paper|test"),
+]
+_META_LABEL_RE = re.compile(r"\b(?:" + "|".join(f"(?P<{k}{i}>{p})" for i, (k, p) in enumerate(META_LABELS)) + r")(?![\w])", re.I)
+# a question header on its own line: "Question 3", "Q.3", "### Question 3"
+QHEAD_ONLY = re.compile(r"^\s*(?:Q(?:uestion)?|Ques|Qn)\s*\.?\s*(?:No\.?\s*)?(\d{1,3})\s*[.:)]?\s*$", re.I)
+INSTRUCTION_TEXT = re.compile(
+    r"^\s*(?:answer|attempt|all\s+questions|write|use|read|candidates?|students?|do\s+not|don'?t|there\s+are|this\s+(?:question\s+)?paper|"
+    r"each\s+question|marks?\b|the\s+(?:question\s+)?paper|the\s+teacher|questions?\s+\d|question\s+(?:no\.?\s*)?\d|sections?\b|show|draw|"
+    r"calculators?|mobile|electronic|time\b|separate|neat|illegible|internal\s+choice|figures?\s+(?:in|to)|start|begin|ensure|check|"
+    r"no\s+(?:marks|negative)|negative\s+marking|for\s+(?:numerical|each|all|multiple)|in\s+(?:case|section)|lines\s+labelled|you\s+(?:must|may|should|have)|"
+    r"select|choose\s+(?:one|any)|only\b|rough\s+work|blue|black)",
+    re.I,
 )
 SECTION_HEADING = re.compile(r"^\s*(?:section|part)\s*[-–:]?\s*([A-Z]|[IVX]{1,4}|\d{1,2})\b\s*[-–:.]?\s*(.*)$", re.I)
 PASSAGE_HEADING = re.compile(
@@ -55,20 +110,32 @@ META_PATTERNS = {
     "duration": re.compile(r"(?:time(?:\s+allowed)?|duration)\s*[:\-–]?\s*(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?)\b", re.I),
     "total_marks": re.compile(r"(?:max(?:imum)?\.?\s*marks?|total\s+marks?|full\s+marks?)\s*[:\-–]?\s*(\d+)", re.I),
 }
-INSTRUCTIONS_HEADING = re.compile(r"^\s*(?:general\s+)?instructions?\s*[:.]?\s*$", re.I)
+INSTRUCTIONS_HEADING = re.compile(
+    r"^\s*(?:general\s+|important\s+|special\s+)?instructions?(?:\s+(?:to|for)\s+(?:the\s+)?(?:candidates?|students?|examinees?))?\s*[:.\-–—]?\s*$"
+    r"|^\s*read\s+the\s+(?:following\s+)?instructions(?:\s+carefully)?\s*[:.]?\s*$",
+    re.I,
+)
 TICK = re.compile(r"\s*(?:✓|✔|☑|\(correct\)|\[correct\]|\*correct\*)\s*", re.I)
 BLANK = re.compile(r"_{3,}|…{2,}|\.{5,}|\(\s*\)\s*$|\[\s*\]")
 LONG_HINTS = re.compile(r"\b(explain|describe|discuss|derive|elaborate|in\s+detail|write\s+(?:a\s+)?(?:short\s+)?note|essay|compare\s+and\s+contrast|illustrate|prove)\b", re.I)
 MULTI_HINTS = re.compile(r"\b(select\s+all|choose\s+all|more\s+than\s+one|one\s+or\s+more\s+(?:correct|options)|all\s+that\s+apply|multiple\s+correct)\b", re.I)
 TF_HINTS = re.compile(r"\b(true\s+or\s+false|true\s*/\s*false|\(\s*T\s*/\s*F\s*\)|state\s+whether)\b", re.I)
 MATCH_HINTS = re.compile(r"\bmatch\b", re.I)
+CALC_HINTS = re.compile(r"\b(calculate|compute|evaluate\s+the|find\s+the\s+(?:value|magnitude|current|resistance|voltage|force|energy|work)|"
+                        r"determine\s+the\s+(?:value|magnitude)|how\s+(?:much|many)|what\s+is\s+the\s+value)\b", re.I)
+# a paper-kind line printed above or below the title ("PRACTICE ASSESSMENT / SAMPLE FILE", "Half-yearly examination")
+PAPER_KIND = re.compile(r"\b(assessment|examination|exam|test|quiz|question\s+paper|practice|mock|sample|model\s+paper|worksheet|"
+                        r"half[\s-]*yearly|annual|mid[\s-]*term|term[\s-]*end|unit\s+test|revision|fixture)\b", re.I)
+CHOOSE_LINE = re.compile(r"^\s*(?:choose|select|pick|mark)\s+(?:the\s+)?(?:correct|right|best|appropriate)\s+(?:option|answer|alternative|code)s?\b", re.I)
 
 SECTION_TYPE_HINTS = [
-    (re.compile(r"multiple[\s-]*choice|\bmcqs?\b|choose\s+the\s+(?:correct|best)|objective", re.I), "mcq_single"),
+    # ("objective" alone is not used: "Mixed objective questions" sections also hold true/false, fill-in and matching)
+    (re.compile(r"multiple[\s-]*choice|\bmcqs?\b|choose\s+the\s+(?:correct|best)|objective[\s-]*type", re.I), "mcq_single"),
     (re.compile(r"fill\s+in\s+the\s+blanks?", re.I), "fill_blank"),
     (re.compile(r"true\s+or\s+false|true\s*/\s*false|state\s+whether", re.I), "true_false"),
     (re.compile(r"match\s+the\s+following|matching", re.I), "match_following"),
     (re.compile(r"assertion", re.I), "assertion_reason"),
+    (re.compile(r"numerical|numericals|\bproblems?\b|calculations?", re.I), "numerical"),
     (re.compile(r"very\s+short|short[\s-]*answer|one\s+word|one\s+mark", re.I), "short_answer"),
     (re.compile(r"long[\s-]*answer|essay|descriptive", re.I), "long_answer"),
     (re.compile(r"case[\s-]*(?:study|based)|passage|comprehension|source[\s-]*based", re.I), "case_based"),
@@ -93,6 +160,10 @@ class _QBuild:
     issues: list[tuple[str, str, str]] = field(default_factory=list)  # (code, severity, message)
     ocr_conf: list[float] = field(default_factory=list)
     in_reason: bool = False
+    in_assertion: bool = False
+    expected_tokens: list[str] = field(default_factory=list)  # "Expected answer:" lines (model answers)
+    expected_source: str = ""
+    response_areas: int = 0  # answer-space lines removed from the question
 
 
 class Segmenter:
@@ -111,55 +182,102 @@ class Segmenter:
         self.key_section: Optional[str] = None
         self.last_number: Optional[int] = None
         self.pending_assets: list[Asset] = []
-        self.preamble_lines: list[str] = []
+        self.preamble_lines: list[str] = []  # instructions
+        self.instruction_numbers: list[int] = []
+        self.instr_to_section = False
+        self.title_block = False  # the previous block was the title (for two-line titles)
+        self.title_locked = False  # metadata seen: later short lines are not title continuations
+        self.title_from_kind = False  # the provisional title is a paper-kind line ("PRACTICE ASSESSMENT")
+        self.next: Optional[Block] = None  # look-ahead
+        self.cmap: list[dict] = []
+        self.counts: dict[str, int] = {}
+        self.key_used: set = set()
 
     # ============================================================ driver ==
     def run(self, blocks: list[Block]) -> ImportResult:
-        for b in blocks:
+        for i, b in enumerate(blocks):
+            self.next = blocks[i + 1] if i + 1 < len(blocks) else None
             try:
                 self._consume(b)
             except Exception as e:  # never let one odd block kill the import
+                self._mark(b, "unrecognised")
                 self.res.unrecognised.append(f"[{b.locator or b.page}] could not interpret block ({e}): {b.plain[:120]}")
         self._close_question()
         self._finalise()
         return self.res
+
+    def _mark(self, b: Block, cls: str) -> None:
+        """Record how a source block was classified (import report: content map)."""
+        self.counts[cls] = self.counts.get(cls, 0) + 1
+        if len(self.cmap) < 800:
+            self.cmap.append({"loc": self._loc(b), "class": cls, "text": (b.plain or "").strip()[:90] if b.kind != "table" else f"table {len(b.rows_plain)}×{max((len(r) for r in b.rows_plain), default=0)}"})
 
     def _consume(self, b: Block) -> None:
         plain = b.plain.strip()
         if b.kind == "rule":
             return
         if b.kind == "image":
+            self._mark(b, "image")
             self._attach_asset(b)
             return
         if not plain and b.kind != "table":
             return
+        was_title = self.title_block
+        self.title_block = False
 
-        # ---- answer-key section -------------------------------------
-        if (b.kind == "heading" or len(plain) < 40) and ANSWER_KEY_HEADING.match(plain):
+        # ---- teacher-only material / answer-key section -------------
+        if self._is_teacher_heading(b, plain):
             self._close_question()
             self.mode = "answer_key"
             self.key_section = None
+            self._mark(b, "answer_key_heading")
+            self._teacher_note(b, kind="answer_key" if re.search(r"key|answer|scheme|solution", plain, re.I) else "teacher_note", heading=True)
             return
         if self.mode == "answer_key":
             if self._consume_key(b):
+                self._mark(b, "answer_key_entry")
+                self._teacher_note(b, kind="answer_key")  # keep the key as teacher reference too
                 return
             # a heading that is not key-like ends the key section
             if b.kind == "heading" and not SECTION_HEADING.match(plain):
                 self.mode = "questions"
             elif b.kind != "heading":
-                self.res.unrecognised.append(f"[{self._loc(b)}] unparsed line in answer key: {plain[:160]}")
+                # explanatory text and marking notes inside the teacher section stay teacher-only
+                self._mark(b, "teacher_note")
+                self._teacher_note(b, kind="marking_note" if re.match(r"\s*marking|\s*mark\s+scheme|\s*award|\s*accept", plain, re.I) else "teacher_note")
                 return
 
         # ---- structured question tables -----------------------------
         if b.kind == "table" and self._table_is_question_bank(b):
             self._close_question()
+            if self._table_is_answer_key(b):
+                # "Question | Answer" with only numbers in the question column: a key, not questions
+                self.mode = "answer_key"
+                self._consume_key(b)
+                self._mark(b, "answer_key_entry")
+                self._teacher_note(b, kind="answer_key")
+                return
+            self._mark(b, "question_table")
             self._consume_question_table(b)
             return
 
-        # ---- "Instructions" heading before the questions ---------------
-        if self.cur is None and not self.built and INSTRUCTIONS_HEADING.match(plain):
+        # ---- paper header: institution, title, metadata, candidate fields
+        if self.mode == "preamble" and self.cur is None and not self.built and self.section is None:
+            if self._consume_header(b, plain, was_title):
+                return
+
+        # ---- "Instructions" heading (before the questions, or later for a section / a second paper)
+        if INSTRUCTIONS_HEADING.match(plain) and (b.kind == "heading" or b.emphasis or (self.cur is None and not self.built)):
+            self._close_question()
             self.mode = "instructions"
+            self.instr_to_section = bool(self.built) and self.section is not None
+            self._mark(b, "instructions_heading")
             return
+
+        # ---- numbered instructions are not questions -------------------
+        if self.mode == "instructions" and self.cur is None and b.kind in ("para", "list_item") and not SECTION_HEADING.match(plain):
+            if self._consume_instruction(b, plain):
+                return
 
         # ---- section headings ----------------------------------------
         sec = SECTION_HEADING.match(plain)
@@ -167,15 +285,17 @@ class Segmenter:
         is_heading_like = (
             b.kind == "heading"
             or (sec is not None and len(plain) < 120)
-            or (hint_type is not None and b.kind == "para" and len(plain) < 70 and "?" not in plain
+            # a short type line ("Multiple Choice Questions") is a heading only between questions:
+            # inside a question, "Choose the correct option:" is part of that question
+            or (hint_type is not None and self.cur is None and b.kind == "para" and len(plain) < 70 and "?" not in plain
                 and not OPT_START.match(plain) and not ANSWER_LINE.match(plain)
-                and not ASSERTION_LINE.match(plain) and not REASON_LINE.match(plain)
-                and not (self.cur is not None and plain.rstrip().endswith(".")))
+                and not ASSERTION_LINE.match(plain) and not REASON_LINE.match(plain))
         )
-        if self.mode == "instructions" and b.kind != "heading":
+        if self.mode == "instructions" and b.kind != "heading" and not sec:
             is_heading_like = False  # e.g. "Section A carries 1 mark" inside the instructions
         if is_heading_like and not self._question_start(b):
             if sec or hint_type or self.mode in ("questions",) or b.kind == "heading" and self.res.title:
+                self._mark(b, "section_heading")
                 self._open_section(b, plain, hint_type)
                 return
 
@@ -223,6 +343,233 @@ class Segmenter:
             return
 
         self._consume_in_question(b, plain)
+
+    # ================================================== paper header ==
+    def _is_teacher_heading(self, b: Block, plain: str) -> bool:
+        """A heading (or short emphasised line) that opens teacher-only material such as an answer key."""
+        if b.kind in ("list_item", "table") or Q_START.match(plain):
+            return False
+        if (b.kind == "heading" or len(plain) < 40) and ANSWER_KEY_HEADING.match(plain):
+            return True
+        if not self.built and self.cur is None and PAPER_KIND.search(plain) and not re.search(r"do\s+not|not\s+for|teacher", plain, re.I):
+            return False  # "Practice Assessment | Answer-key extraction test" is the paper's subtitle
+        heading_like = b.kind == "heading" or (
+            b.kind == "para" and len(plain) <= 100 and not plain.endswith((".", "?"))
+            and (b.emphasis or (plain.upper() == plain and any(c.isalpha() for c in plain))))
+        return heading_like and bool(TEACHER_HEADING.search(plain))
+
+    def _teacher_note(self, b: Block, kind: str, heading: bool = False) -> None:
+        tm = self.res.teacher_material
+        if heading:
+            tm.append(TeacherMaterial(kind=kind, title=b.plain.strip()[:160], locator=self._loc(b)))
+            return
+        content = _table_html(b) if b.kind == "table" else b.text
+        if tm and (tm[-1].kind == kind or kind == "teacher_note" or b.kind == "table"):
+            tm[-1].text = (tm[-1].text + ("" if b.kind == "table" else "<br>") + content) if tm[-1].text else content
+            if b.kind == "table" and tm[-1].kind == "teacher_note":
+                tm[-1].kind = "answer_key"
+        else:
+            tm.append(TeacherMaterial(kind=kind, text=content, locator=self._loc(b)))
+
+    def _table_is_answer_key(self, b: Block) -> bool:
+        """'Question | Answer' tables whose question column holds only numbers are a consolidated key."""
+        header = [c.strip() for c in b.rows_plain[0]]
+        qi = next((i for i, h in enumerate(header) if self._QCOL.match(h)), None)
+        if qi is None or len(header) < 2:
+            return False
+        vals = [r[qi].strip() for r in b.rows_plain[1:] if qi < len(r) and r[qi].strip()]
+        return bool(vals) and all(re.fullmatch(r"(?:Q\.?\s*)?\d{1,3}[.)]?", v, re.I) for v in vals)
+
+    @staticmethod
+    def _label_kind(m: re.Match) -> str:
+        return next(k for k, v in m.groupdict().items() if v).rstrip("0123456789")
+
+    def _meta_pairs(self, plain: str) -> list[tuple[str, str, str]]:
+        """'Label: value' pairs in a header line -> [(kind, label, value)].
+
+        Handles "Subject: Physics", "Candidate name: ____ Candidate ID: ____" and the
+        colon-less upper-case form "SUBJECT Physics LEVEL Grade 12" (PDF tables)."""
+        hits = []
+        for m in _META_LABEL_RE.finditer(plain):
+            label = m.group(0)
+            colon = re.match(r"\s*[:：]\s*|\s+[-–]\s+", plain[m.end():])
+            upper_form = label.isupper() and len(label) > 2
+            if not colon and not upper_form:
+                continue
+            hits.append((m, self._label_kind(m), colon.end() if colon else 0))
+        if not hits or hits[0][0].start() > 0:
+            return []
+        out = []
+        for i, (m, kind, skip) in enumerate(hits):
+            end = hits[i + 1][0].start() if i + 1 < len(hits) else len(plain)
+            value = plain[m.end() + skip:end].strip(" |;,")
+            out.append((kind, m.group(0).strip(), value))
+        return out
+
+    def _apply_meta(self, kind: str, label: str, value: str) -> None:
+        r = self.res
+        blank = not value or bool(re.fullmatch(r"[_.…\s-]*", value))
+        if kind == "candidate" or (blank and kind not in ("subject", "duration", "total_marks")):
+            r.metadata.candidate_fields.append(label[:60])
+            return
+        if kind == "subject" and not r.subject:
+            r.subject = value[:80]
+        elif kind == "academic_level" and not r.academic_level:
+            r.academic_level = value[:80]
+        elif kind == "duration" and not r.duration_minutes:
+            m = re.search(r"(\d+(?:\.\d+)?)\s*(hours?|hrs?|h\b|minutes?|mins?|m\b)?", value, re.I)
+            if m:
+                v = float(m.group(1))
+                r.duration_minutes = int(v * 60 if (m.group(2) or "").lower().startswith("h") else v)
+                h2 = re.search(r"(\d+)\s*(?:minutes?|mins?)", value[m.end():], re.I)
+                if h2 and (m.group(2) or "").lower().startswith("h"):
+                    r.duration_minutes += int(h2.group(1))
+            else:
+                r.metadata.fields[label] = value
+        elif kind == "total_marks" and not r.total_marks:
+            m = re.search(r"\d+(?:\.\d+)?", value)
+            if m:
+                r.total_marks = float(m.group(0))
+            else:
+                r.metadata.fields[label] = value
+        elif kind == "institution" and not r.institution:
+            r.institution = value[:160]
+        else:
+            r.metadata.fields[label[:60]] = value[:200]
+
+    def _consume_header(self, b: Block, plain: str, was_title: bool) -> bool:
+        """Paper header before the instructions / first section. Returns True when consumed."""
+        r = self.res
+        if INSTRUCTIONS_HEADING.match(plain) or SECTION_HEADING.match(plain) or PASSAGE_HEADING.match(plain):
+            return False
+        if b.kind == "table":
+            # metadata grid: SUBJECT | Physics | LEVEL | Grade 12  (label cell followed by value cell)
+            pairs, n_cells = [], 0
+            for row in b.rows_plain:
+                cells = [c.strip() for c in row if c.strip()]
+                n_cells += len(cells)
+                i = 0
+                while i < len(cells):
+                    lab = cells[i].rstrip(":： ")
+                    m = _META_LABEL_RE.fullmatch(lab)
+                    if m and i + 1 < len(cells):
+                        pairs.append((self._label_kind(m), lab, cells[i + 1]))
+                        i += 2
+                    else:
+                        pairs.extend(self._meta_pairs(cells[i]))
+                        i += 1
+            if pairs and len(pairs) * 2 >= n_cells - 1:
+                for kind, label, value in pairs:
+                    self._apply_meta(kind, label, value)
+                self._mark(b, "exam_metadata")
+                self.title_locked = True
+                return True
+            return False
+        qs = Q_START.match(plain)
+        if qs or (b.kind == "list_item" and b.ordered):
+            # numbered lines before any section: instructions unless they read like a question
+            if self._looks_like_question(b, plain):
+                return False
+            if INSTRUCTION_TEXT.match(qs.group(4) if qs else plain):
+                self.mode = "instructions"
+                return self._consume_instruction(b, plain)
+            return False
+        pairs = self._meta_pairs(plain)
+        if pairs:
+            for kind, label, value in pairs:
+                self._apply_meta(kind, label, value)
+            self._mark(b, "candidate_field" if all(k == "candidate" or not v.strip("_.… ") for k, _, v in pairs) else "exam_metadata")
+            self.title_locked = True
+            return True
+        for key, pat in META_PATTERNS.items():  # "Time: 3 hours   Max. Marks: 80" written inline
+            if pat.search(plain) and len(plain) < 140:
+                self._consume_preamble(b, plain)
+                self._mark(b, "exam_metadata")
+                self.title_locked = True
+                return True
+        short = len(plain) <= 140 and not plain.endswith((".", "?")) or b.kind == "heading"
+        if not short:
+            return False
+        if INSTITUTION.search(plain) and not r.institution and not r.title and len(plain) <= 120:
+            r.institution = plain[:160]
+            self._mark(b, "institution")
+            return True
+        kind_line = bool(PAPER_KIND.search(plain))
+        if not r.title:
+            r.title = plain[:150]
+            self.title_from_kind = kind_line
+            self.title_block = True
+            self._mark(b, "exam_title")
+            return True
+        if not getattr(self, "title_locked", False):
+            if self.title_from_kind and not kind_line:
+                # "PRACTICE ASSESSMENT" above "Grade 12 Physics": the first line was a paper-kind line
+                r.metadata.subtitle = r.title
+                r.title = plain[:150]
+                self.title_from_kind = False
+                self.title_block = True
+                self._mark(b, "exam_title")
+                return True
+            if was_title and not kind_line and len(plain) <= 80 and not r.title.endswith(plain):
+                # two-line title: "Grade 12 Physics" / "Electricity & Magnetism"
+                r.title = f"{r.title} — {plain}"[:150]
+                self._mark(b, "exam_title")
+                return True
+        if kind_line and not r.metadata.subtitle:
+            r.metadata.subtitle = plain[:160]
+            self._mark(b, "exam_subtitle")
+            return True
+        if INSTITUTION.search(plain) and not r.institution:
+            r.institution = plain[:160]
+            self._mark(b, "institution")
+            return True
+        r.metadata.header_lines.append(plain[:200])
+        self._mark(b, "header_text")
+        return True
+
+    def _looks_like_question(self, b: Block, plain: str) -> bool:
+        """Evidence that a numbered line is a question rather than an instruction."""
+        body = plain
+        qs = Q_START.match(plain)
+        if qs:
+            body = qs.group(4)
+        if body.rstrip().endswith("?") or BLANK.search(body) or MARKS_TAG.search(body):
+            return True
+        if ASSERTION_LINE.match(body) or TF_HINTS.search(body) and not INSTRUCTION_TEXT.match(body):
+            return True
+        return self._options_follow()
+
+    def _options_follow(self) -> bool:
+        nxt = self.next
+        if nxt is not None and nxt.kind != "table":
+            np_ = nxt.plain.strip()
+            if OPT_START.match(np_) or (nxt.kind == "list_item" and nxt.level > 0) or (nxt.kind == "list_item" and nxt.checked is not None):
+                return True
+        return False
+
+    def _consume_instruction(self, b: Block, plain: str) -> bool:
+        """A numbered/bulleted line inside the instructions. Returns False if it should be read as a question."""
+        qs = Q_START.match(plain)
+        num = b.list_label if (b.kind == "list_item" and b.ordered and b.list_label.isdigit()) else (qs.group(1) or qs.group(2) or qs.group(3)) if qs else None
+        if self._looks_like_question(b, plain):
+            body = qs.group(4) if qs else plain
+            strong = self._options_follow() or bool(BLANK.search(body)) or bool(MARKS_TAG.search(body))
+            if strong or not INSTRUCTION_TEXT.match(body):
+                return False  # the questions start without a section heading
+            self.res.warnings.append(f"[{self._loc(b)}] numbered line in the instructions reads partly like a question; "
+                                     f"kept as instruction {num or ''}: {plain[:100]}")
+        text = plain if not (b.kind == "list_item" and b.ordered) else f"{b.list_label}. {plain}"
+        if b.kind == "list_item" and not b.ordered:
+            text = f"• {plain}"
+        if self.instr_to_section and self.section is not None:
+            # an Instructions block after questions belongs to the current section, not to the paper header
+            self.section.instructions = (self.section.instructions + "\n" + text).strip()
+        else:
+            self.preamble_lines.append(text)
+        if num:
+            self.instruction_numbers.append(int(num))
+        self._mark(b, "instruction")
+        return True
 
     # ======================================================= preamble ==
     def _consume_preamble(self, b: Block, plain: str) -> None:
@@ -285,6 +632,9 @@ class Segmenter:
             return b.list_label, b.text
         if b.kind not in ("para", "heading", "list_item"):
             return None
+        h = QHEAD_ONLY.match(b.plain)
+        if h and (b.kind == "heading" or b.emphasis or len(b.plain.strip()) < 20):
+            return h.group(1), ""  # "### Question 3": the text follows in the next block
         m = Q_START.match(b.plain)
         if not m:
             return None
@@ -332,10 +682,20 @@ class Segmenter:
         if ANSWER_LINE.match(to_plain(rich)) or EXPLANATION_LINE.match(to_plain(rich)):
             qb.issues.append(("not_a_question", "warning", "This numbered item reads like an answer or note, not a question."))
         self.cur = qb
+        self._mark(b, "question")
         self._track_ocr(b)
         if self.pending_assets:
             q.assets.extend(self.pending_assets)
             self.pending_assets = []
+        head = QHEAD_META.match(to_plain(rich))
+        if head and (b.kind == "heading" or b.emphasis or len(to_plain(rich)) < 60) and (head.group(1) or not to_plain(rich).strip()):
+            # "Question 6 — 2 marks — Multiple select": a header line, the question text follows
+            if head.group(1):
+                q.marks = float(head.group(1))
+                q.metadata["marks_source"] = "question header"
+            if head.group(2):
+                q.metadata["declared_type"] = head.group(2).strip()
+            return
         self._add_question_text(rich, b)
 
     OCR_LINE_THRESHOLD = 0.9
@@ -354,6 +714,7 @@ class Segmenter:
         m = ASSERTION_LINE.match(plain)
         if m:
             self.cur.q.assertion = escape(m.group(1)).strip()
+            self.cur.in_assertion = True
             return
         # inline options "... (a) x (b) y (c) z (d) w"
         stem, opts = _split_inline_options(rich)
@@ -376,27 +737,53 @@ class Segmenter:
             qb.text_parts.append(f"<pre><code>{b.text}</code></pre>")
             return
 
-        m = ANSWER_LINE.match(plain)
+        # answer space printed for the candidate ("Answer: ______", "Working: ....", "Answer: True / False")
+        am = ANSWER_LINE.match(plain)
+        if RESPONSE_AREA.match(plain) or (am and (RESPONSE_AREA.match(am.group(1)) or ANSWER_TEMPLATE.match(am.group(1)))):
+            qb.response_areas += 1
+            qb.opt_open = qb.in_reason = qb.in_assertion = False
+            self._mark(b, "response_area")
+            return
+        m = EXPECTED_LINE.match(plain)
         if m:
-            qb.answer_tokens.append(m.group(1).strip())
+            qb.expected_tokens.append(m.group(1).strip())
+            qb.expected_source = f"expected-answer line ({self._loc(b)})"
+            qb.opt_open = qb.in_reason = qb.in_assertion = False
+            self._mark(b, "expected_answer")
+            return
+        if am:
+            qb.answer_tokens.append(am.group(1).strip())
             qb.answer_source = f"inline answer line ({self._loc(b)})"
-            qb.opt_open = False
+            qb.opt_open = qb.in_reason = qb.in_assertion = False
+            self._mark(b, "answer_line")
             return
         m = EXPLANATION_LINE.match(plain)
         if m:
             qb.q.explanation = (qb.q.explanation + " " + escape(m.group(1))).strip()
-            qb.opt_open = False
+            qb.opt_open = qb.in_reason = qb.in_assertion = False
+            self._mark(b, "explanation")
             return
         m = ASSERTION_LINE.match(plain)
         if m:
             qb.q.assertion = escape(m.group(1)).strip()
             qb.in_reason = False
+            qb.in_assertion = True
+            self._mark(b, "assertion")
             return
         m = REASON_LINE.match(plain)
         if m and (qb.q.assertion or "assertion" in " ".join(qb.text_parts).lower()):
             qb.q.reason = escape(m.group(1)).strip()
             qb.in_reason = True
+            qb.in_assertion = False
+            self._mark(b, "reason")
             return
+        if (qb.in_reason or qb.in_assertion) and (CHOOSE_LINE.match(plain) or (plain.endswith(":") and len(plain) < 80)):
+            # "Choose the correct option:" after the reason belongs to the question stem
+            qb.in_reason = qb.in_assertion = False
+            qb.text_parts.append(b.text)
+            self._mark(b, "question_text")
+            return
+        self._mark(b, "option" if OPT_START.match(plain) or b.kind == "list_item" else "question_text")
 
         # task list items: "- [x] option" / "- [ ] option"
         if b.kind == "list_item" and b.checked is not None:
@@ -449,7 +836,9 @@ class Segmenter:
             return
 
         # continuation text
-        if qb.in_reason:
+        if qb.in_assertion:
+            qb.q.assertion += " " + b.text
+        elif qb.in_reason:
             qb.q.reason += " " + b.text
         elif qb.opt_open and qb.q.options and self.fmt == "pdf":
             # wrapped option line in a PDF
@@ -478,6 +867,7 @@ class Segmenter:
         if inferred_label:
             qb.q.metadata["option_labels_inferred"] = True
         qb.opt_open = True
+        qb.in_reason = qb.in_assertion = False
 
     # ---------------------------------------------------- match rows --
     _MATCH_ROW = re.compile(r"^\s*\(?([A-Da-d]|i{1,3}|iv)\)?[.)]?\s+(.+?)\s{2,}\(?(\d|[ivx]{1,4}|[p-s]|[P-S])\)?[.)]?\s+(.+)$")
@@ -668,11 +1058,31 @@ class Segmenter:
         self.cur = None
         text = " ".join(p for p in qb.text_parts if p).strip()
         text = re.sub(r"(<br>\s*){3,}", "<br><br>", text)
-        mm = MARKS_TAIL.search(to_plain(text))
-        if mm:
-            qb.q.marks = float(mm.group(1))
-            text = MARKS_TAIL.sub("", text)
+        if self.fmt == "pdf":
+            # a word hyphenated at a line end: "current- carrying" -> "current-carrying"
+            text = re.sub(r"(?<=[A-Za-z])-((?:\s*</?\w+>)*)\s+(?=(?:<\w+>)*[a-z])", r"-\1", text)
+            qb.q.assertion = re.sub(r"(?<=[A-Za-z])- (?=[a-z])", "-", qb.q.assertion)
+            qb.q.reason = re.sub(r"(?<=[A-Za-z])- (?=[a-z])", "-", qb.q.reason)
+        # "[2 marks | Select all that apply]" at the start or end of the question (or of the reason line)
+        for attr in ("text", "reason", "assertion"):
+            val = text if attr == "text" else getattr(qb.q, attr)
+            new, found = _take_marks_tag(val)
+            if found:
+                marks, declared = found
+                if "marks_source" not in qb.q.metadata:
+                    qb.q.marks = marks
+                    qb.q.metadata["marks_source"] = "marks tag"
+                if declared and not qb.q.metadata.get("declared_type"):
+                    qb.q.metadata["declared_type"] = declared
+                if attr == "text":
+                    text = new
+                else:
+                    setattr(qb.q, attr, new)
+                break
+        if qb.response_areas:
+            qb.q.metadata["response_lines"] = qb.response_areas
         qb.q.text = sanitize(text)
+        qb.q.assertion = sanitize(qb.q.assertion.strip())
         qb.q.reason = sanitize(qb.q.reason.strip())
         for o in qb.q.options:
             o.text = sanitize(o.text)
@@ -701,28 +1111,49 @@ class Segmenter:
                 sec = next((s for s in r.sections if s.id == q.section_id), None)
                 hint = self._type_hint(sec.title) if sec else None
 
-            # ---- answer evidence from the answer-key section
-            if not qb.answer_tokens and not qb.marked_options:
-                key_hit = self.key.get((section_key, q.number))
-                ambiguous = False
-                if key_hit is None and (None, q.number) in self.key:
-                    key_hit = self.key[(None, q.number)]
-                    ambiguous = numbers_seen.get(q.number, 0) > 1
-                if key_hit:
-                    qb.answer_tokens.append(key_hit[0])
-                    qb.answer_source = f"answer key ({key_hit[1]})"
-                    if ambiguous:
-                        qb.q.metadata["key_ambiguous"] = True
+            # ---- answer evidence from the consolidated answer key (Pattern C / D)
+            kk = (section_key, q.number)
+            key_hit = self.key.get(kk)
+            ambiguous = False
+            if key_hit is None and (None, q.number) in self.key:
+                kk = (None, q.number)
+                key_hit = self.key[kk]
+                ambiguous = numbers_seen.get(q.number, 0) > 1
+            inline = bool(qb.answer_tokens or qb.marked_options)
+            if key_hit:
+                self.key_used.add(kk)
+            if key_hit and not inline:
+                qb.answer_tokens.append(key_hit[0])
+                qb.answer_source = f"answer key ({key_hit[1]})"
+                if ambiguous:
+                    qb.q.metadata["key_ambiguous"] = True
 
             self._classify(qb, hint)
             self._resolve_answer(qb)
+            if key_hit and inline:
+                self._cross_check(qb, key_hit)
+            if qb.expected_tokens:
+                # Pattern B: "Expected answer:" is the model answer / worked solution (teacher-only)
+                exp = " ".join(qb.expected_tokens)
+                q.metadata["expected_answer"] = exp
+                q.explanation = (q.explanation + " " if q.explanation else "") + escape(exp)
             self._score(qb)
             r.questions.append(q)
 
         if self.key:
-            used = sum(1 for q in r.questions if "answer key" in q.answer.note)
-            if used < len(self.key):
-                r.warnings.append(f"Answer key has {len(self.key)} entries but only {used} could be matched to questions.")
+            unused = [k for k in self.key if k not in self.key_used]
+            if unused:
+                r.warnings.append(f"Answer key has {len(self.key)} entries but {len(unused)} could not be matched to a question: "
+                                  + ", ".join(f"{s + ' ' if s else ''}{n}" for s, n in unused[:12]))
+        missing = [q.number for q in r.questions if q.answer.status == "missing" and q.type not in ("short_answer", "long_answer", "case_based")]
+        if missing:
+            r.warnings.append(f"No answer found in the source for question(s) {', '.join(missing[:30])}; none was invented. Set them in the editor.")
+        written = [q.number for q in r.questions if q.answer.status == "missing" and q.type in ("short_answer", "long_answer", "case_based")]
+        if written:
+            r.warnings.append(f"No model answer in the source for written question(s) {', '.join(written[:30])}; none was invented "
+                              "(they are marked by the teacher).")
+        r.content_counts = dict(self.counts)
+        r.content_map = self.cmap
         # drop empty sections
         used_secs = {q.section_id for q in r.questions}
         for s in r.sections:
@@ -743,7 +1174,11 @@ class Segmenter:
         opts_plain = [to_plain(o.text).strip().lower().rstrip(".") for o in q.options]
         tc = 0.95
         declared = str(q.metadata.get("declared_type", "")).lower()
-        if q.assertion or (q.reason and "assertion" in plain.lower()):
+        d_multi = bool(MULTI_HINTS.search(declared)) or "multi" in declared
+        d_tf = bool(TF_HINTS.search(declared)) or ("true" in declared and "false" in declared)
+        d_fill = "fill" in declared or "blank" in declared
+        d_num = "numer" in declared or "calculat" in declared
+        if q.assertion or (q.reason and "assertion" in plain.lower()) or ("assertion" in declared and (q.reason or q.options)):
             t = "assertion_reason"
             if not q.options:
                 qb.issues.append(("ar_no_options", "warning", "Assertion–reason question without answer options; add the standard options in the editor."))
@@ -757,7 +1192,7 @@ class Segmenter:
             elif len(q.options) == 1:
                 t = "unclassified"
                 qb.issues.append(("single_option", "error", "Only one option was found."))
-            elif MULTI_HINTS.search(plain) or "multi" in declared or len(set(qb.marked_options)) > 1 or _multi_answer(qb.answer_tokens):
+            elif MULTI_HINTS.search(plain) or d_multi or len(set(qb.marked_options)) > 1 or _multi_answer(qb.answer_tokens):
                 t = "mcq_multi"
             else:
                 t = "mcq_single"
@@ -771,12 +1206,16 @@ class Segmenter:
             if labels and labels != list(range(len(labels))) and not q.metadata.get("option_labels_inferred"):
                 qb.issues.append(("option_sequence", "warning", f"Option labels are not in sequence: {', '.join(o.label for o in q.options)}."))
                 tc = min(tc, 0.7)
-        elif TF_HINTS.search(plain) or hint == "true_false" or "true" in declared and "false" in declared:
+        elif TF_HINTS.search(plain) or hint == "true_false" or d_tf:
             t = "true_false"
-        elif BLANK.search(plain) or hint == "fill_blank":
+        elif BLANK.search(plain) or hint == "fill_blank" or d_fill:
             t = "fill_blank"
             if not BLANK.search(plain):
                 tc = 0.75
+        elif not q.passage_id and not LONG_HINTS.search(plain) and len(plain) >= 8 and (
+                d_num or hint == "numerical" or CALC_HINTS.search(plain)):
+            t = "numerical"
+            tc = 0.9 if (d_num or hint == "numerical") else 0.8
         elif q.passage_id and hint in (None, "case_based"):
             t = "case_based"
         elif q.assets and len(plain) < 200:
@@ -811,6 +1250,10 @@ class Segmenter:
             q.answer = a
             return
         if not qb.answer_tokens:
+            if qb.expected_tokens and not q.options and q.type in ("numerical", "short_answer", "long_answer", "fill_blank", "case_based", "image_based"):
+                # Pattern B alone: "Expected answer: 5 A" is the answer for a written / numerical question
+                q.answer = self._answer_from(q, qb.expected_tokens[-1], qb.expected_source)
+                return
             if qb.emphasised_options and len(qb.emphasised_options) == 1 and q.options:
                 i = qb.emphasised_options[0]
                 a.option_ids = [q.options[i].id]
@@ -819,9 +1262,42 @@ class Segmenter:
                 a.note = "only formatting suggests this answer (highlight/bold); teacher must confirm"
             q.answer = a
             return
-        raw = qb.answer_tokens[-1]
+        q.answer = self._answer_from(q, qb.answer_tokens[-1], qb.answer_source)
+
+    def _cross_check(self, qb: _QBuild, key_hit: tuple[str, str]) -> None:
+        """Inline answer (Pattern A) and consolidated key (Pattern C) both exist: they must agree."""
+        q = qb.q
+        k = self._answer_from(q, key_hit[0], f"answer key ({key_hit[1]})")
+        a = q.answer
+        if k.status != "extracted" or a.status != "extracted":
+            q.answer.note += f"; consolidated key ({key_hit[1]}) also lists: {to_plain(key_hit[0])[:60]}"
+            return
+        if q.type in ("numerical", "short_answer", "long_answer", "fill_blank", "case_based", "image_based"):
+            n = lambda s: re.sub(r"[\s.]+", " ", to_plain(s).lower()).strip()  # noqa: E731
+            ka, kb = n(" ".join(a.text)), n(" ".join(k.text))
+            same = ka == kb or (kb and kb in ka) or (ka and ka in kb)
+            if not same and q.type == "numerical":
+                from ..generator import _final_number  # value after the last "=", e.g. "I = 12/4 = 3 A" -> 3
+                va, vk = _final_number(" ".join(a.text)), _final_number(" ".join(k.text))
+                same = va is not None and vk is not None and abs(va - vk) <= 1e-9 + 0.01 * abs(vk)
+            if same:
+                q.answer.note += f"; agrees with the consolidated key ({key_hit[1]})"
+            else:
+                q.answer.note += f"; consolidated key wording differs: {to_plain(key_hit[0])[:80]}"
+                q.metadata["key_text_variant"] = to_plain(key_hit[0])
+            return
+        same = sorted(a.option_ids) == sorted(k.option_ids) and a.pairs == k.pairs
+        if same:
+            q.answer.note += f"; agrees with the consolidated key ({key_hit[1]})"
+        else:
+            q.answer.status = "uncertain"
+            q.answer.note += f"; CONFLICT: the consolidated key ({key_hit[1]}) says {to_plain(key_hit[0])[:40]}"
+            qb.issues.append(("key_conflict", "warning", "The inline answer and the consolidated answer key disagree; confirm the correct answer."))
+
+    def _answer_from(self, q: Question, raw: str, source: str) -> Answer:
+        a = Answer()
         a.raw = raw
-        a.note = qb.answer_source
+        a.note = source
         rawp = to_plain(raw)
         if q.metadata.get("key_ambiguous"):
             a.note += "; question numbers repeat across sections, key match is ambiguous"
@@ -857,23 +1333,27 @@ class Segmenter:
                 a.option_ids = ["true" if to_plain(o.text).lower().startswith("t") else "false"]
                 q.options = []
         elif q.type == "match_following" and q.match:
-            pairs = re.findall(r"([A-Da-d]|i{1,3}|iv)\s*[-–→:=]\s*(\d|[ivx]{1,4}|[p-sP-S])", rawp)
+            # "A-2, B-1" or "1-c, 2-b": the first token names the left item, the second the right item
+            pairs = re.findall(r"(?<![\w])(\d{1,2}|[A-Ha-h]|i{1,3}|iv|vi{0,3})\s*[-–→:=)]\s*\(?(\d{1,2}|[A-Ha-h]|[ivx]{1,4}|[p-sP-S])(?![\w])", rawp)
             if pairs:
                 for l, rgt in pairs:
                     li = _any_index(l)
                     ri = _any_index(rgt)
-                    if li is not None and ri is not None:
+                    if li is not None and ri is not None and li < len(q.match.left) and ri < len(q.match.right):
                         a.pairs[str(li)] = ri
-                a.status = "extracted" if len(a.pairs) == len(q.match.left) else "uncertain"
+                ok = len(a.pairs) == len(q.match.left) and len(set(a.pairs.values())) == len(a.pairs)
+                a.status = "extracted" if ok else "uncertain"
+                if not ok:
+                    a.note += "; the pairs do not cover every item exactly once"
             else:
                 a.status = "uncertain"
         else:
-            # fill in the blank / short / long answer: model answer text
-            a.text = [t.strip() for t in re.split(r"\s*/\s*|\s+or\s+", rawp) if t.strip()] if q.type == "fill_blank" else [rawp]
+            # fill in the blank / numerical / short / long answer: model answer text
+            a.text = [t.strip() for t in re.split(r"\s*/\s*|\s+or\s+", rawp) if t.strip()] if q.type == "fill_blank" else [rawp.strip()]
             a.status = "extracted"
         if q.metadata.get("key_ambiguous") and a.status == "extracted":
             a.status = "uncertain"
-        q.answer = a
+        return a
 
     def _score(self, qb: _QBuild) -> None:
         q = qb.q
@@ -903,6 +1383,23 @@ class Segmenter:
 
 
 # ------------------------------------------------------------- helpers --
+def _take_marks_tag(rich: str) -> tuple[str, Optional[tuple[float, str]]]:
+    """Remove a leading or trailing marks tag from rich text -> (text, (marks, declared type))."""
+    plain = to_plain(rich)
+    for m in MARKS_TAG.finditer(plain):
+        before, after = plain[: m.start()].strip(), plain[m.end():].strip()
+        if before and after:
+            continue  # "(2 m) long" in the middle of a sentence is not a marks tag
+        tag_plain = m.group(0)
+        # remove the tag from the rich text (tags such as <b> may wrap it)
+        pat = r"\s*".join(re.escape(ch) for ch in re.sub(r"\s+", "", tag_plain))
+        pat = pat.replace(r"\s*", r"(?:\s|<[^>]{0,40}>|&nbsp;)*")
+        new = re.sub(pat, "", rich, count=1)
+        new = re.sub(r"<(b|strong|i|em|u|span)>\s*</\1>", "", new).strip()
+        return new, (float(m.group(1)), (m.group(2) or "").strip())
+    return rich, None
+
+
 def _norm_section(title: str) -> Optional[str]:
     m = SECTION_HEADING.match(title or "")
     return m.group(1).upper() if m else None

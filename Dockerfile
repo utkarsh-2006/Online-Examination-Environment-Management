@@ -6,7 +6,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     EXAMFORGE_DATA=/data \
-    EXAMFORGE_WORKERS=1
+    EXAMFORGE_WORKERS=1 \
+    EXAMFORGE_OCR_DET_SIDE=1280 \
+    EXAMFORGE_MAX_OCR_PAGES=5 \
+    EXAMFORGE_MAX_PDF_PAGES=60 \
+    EXAMFORGE_MAX_PROCESS_SECONDS=300
+# memory limit: read from the container's cgroup (Render: 512 MB); set EXAMFORGE_MEMORY_LIMIT_MB to override
 
 # opencv-python (needed by RapidOCR for scanned PDFs) loads libGL and glib at import time
 RUN apt-get update \

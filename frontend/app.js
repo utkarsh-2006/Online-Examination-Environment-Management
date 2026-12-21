@@ -10,7 +10,7 @@
 const $app = document.getElementById("app");
 const TYPE_LABELS = {
   mcq_single: "Single-choice MCQ", mcq_multi: "Multiple-select MCQ", true_false: "True / False",
-  fill_blank: "Fill in the blank", short_answer: "Short answer", long_answer: "Long answer",
+  fill_blank: "Fill in the blank", numerical: "Numerical", short_answer: "Short answer", long_answer: "Long answer",
   match_following: "Match the following", assertion_reason: "Assertion & reason", image_based: "Image-based",
   case_based: "Passage / case-based", unclassified: "Unclassified (review)",
 };
@@ -18,7 +18,7 @@ const ANSWER_LABELS = {
   extracted: ["Answer from source", "b-ok"], teacher_confirmed: ["Confirmed by teacher", "b-brand"],
   missing: ["Answer missing", "b-warn"], uncertain: ["Answer uncertain", "b-err"],
 };
-const OBJECTIVE = new Set(["mcq_single", "mcq_multi", "true_false", "assertion_reason", "match_following", "fill_blank"]);
+const OBJECTIVE = new Set(["mcq_single", "mcq_multi", "true_false", "assertion_reason", "match_following", "fill_blank", "numerical"]);
 const LANG_NAMES = { en: "English", ta: "தமிழ்", hi: "हिन्दी", te: "తెలుగు", ml: "മലയാളം", kn: "ಕನ್ನಡ" };
 const LETTERS = "ABCDEFGH";
 const AR_OPTIONS = [
@@ -60,11 +60,27 @@ function toast(msg, err = false) {
   setTimeout(() => t.remove(), 3200);
 }
 
+// gateway errors come from the hosting proxy (server restarting / unreachable), not from the app
+const UNAVAILABLE = new Set([0, 502, 503, 504]);
 async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: opts.body && !(opts.body instanceof FormData) ? { "Content-Type": "application/json" } : {}, ...opts });
+  let r;
+  try {
+    r = await fetch(path, { headers: opts.body && !(opts.body instanceof FormData) ? { "Content-Type": "application/json" } : {}, ...opts });
+  } catch {
+    const e = new Error("The server could not be reached. Check the connection and try again.");
+    e.status = 0;
+    throw e;
+  }
   let data = null;
-  try { data = await r.json(); } catch { /* non-JSON */ }
-  if (!r.ok) throw new Error((data && data.detail) || `${r.status} ${r.statusText}`);
+  try { data = await r.json(); } catch { /* non-JSON, e.g. the host's 502 page */ }
+  if (!r.ok) {
+    const msg = (data && data.detail) || (UNAVAILABLE.has(r.status)
+      ? "The server is temporarily unavailable (it may be restarting). Wait a moment and try again."
+      : `Request failed (${r.status} ${r.statusText}).`);
+    const e = new Error(msg);
+    e.status = r.status;
+    throw e;
+  }
   return data;
 }
 
@@ -129,12 +145,17 @@ function renderStepper(active) {
     else if (key === "processing" && state.lastJobs) href = `#/processing/${state.lastJobs}`;
     else if (id && ["edit", "config", "summary"].includes(key)) href = `#/exam/${id}/${key}`;
     else if (key === "paper" && sessionStorage.getItem("lastPaper")) href = `#/paper/${sessionStorage.getItem("lastPaper")}`;
-    nav.append(h("span", {
-      class: `step ${i === idx ? "active" : i < idx ? "done" : ""} ${href && i !== idx ? "link" : ""}`,
-      onclick: href ? () => (location.hash = href) : null,
-    }, label));
+    const cls = `step ${i === idx ? "active" : i < idx ? "done" : ""}`;
+    // reachable steps are real links (keyboard and screen-reader friendly); the others stay plain text
+    nav.append(href && i !== idx ? h("a", { class: cls + " link", href }, label) : h("span", { class: cls, "aria-current": i === idx ? "step" : null }, label));
   }
+  // on phones the stepper is a horizontal strip: bring the current step into view
+  const act = nav.querySelector(".step.active");
+  if (act && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = Math.max(0, act.offsetLeft - (nav.clientWidth - act.offsetWidth) / 2);
 }
+// layouts that differ by screen width (kept in step with the breakpoints in styles.css)
+const WIDE_EDITOR = window.matchMedia("(min-width: 1001px)");
+WIDE_EDITOR.addEventListener("change", (e) => { if (e.matches) document.querySelectorAll("details.side-more").forEach((d) => (d.open = true)); });
 
 window.addEventListener("beforeunload", (e) => { if (state.dirty) { e.preventDefault(); e.returnValue = ""; } });
 document.getElementById("brand").addEventListener("click", () => (location.hash = "#/"));
@@ -147,6 +168,8 @@ async function route() {
     state.dirty = false;
   }
   window.scrollTo(0, 0);
+  // leaving the student exam by any route (e.g. the phone's Back button) must not leave its full-screen overlay behind
+  if (parts[0] !== "paper") document.querySelectorAll(".exam-shell, .modal-bg").forEach((e) => e.remove());
   try {
     if (!parts.length) return viewUpload();
     if (parts[0] === "processing") return viewProcessing(parts[1].split(","));
@@ -179,10 +202,12 @@ async function viewUpload() {
   const go = h("button", { class: "btn primary big", disabled: true, onclick: () => startUpload() }, "Process documents →");
   const input = h("input", { type: "file", multiple: true, accept: ".html,.htm,.pdf,.docx,.md,.markdown", style: { display: "none" },
     onchange: (e) => addFiles(e.target.files) });
-  const dz = h("div", { class: "dropzone", onclick: () => input.click() },
+  const dz = h("div", { class: "dropzone", role: "button", tabindex: "0", "aria-label": "Choose question papers to upload", onclick: () => input.click(),
+    onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.click(); } } },
     h("div", { class: "big-icon" }, "📄"),
-    h("h2", null, "Drop existing question papers here"),
-    h("p", { class: "muted" }, "or click to choose files · HTML, PDF, Word (.docx), Markdown · up to 10 files, ", maxMb, " MB each"),
+    h("h2", null, h("span", { class: "desk-only" }, "Drop existing question papers here"), h("span", { class: "mob-only" }, "Add question papers")),
+    h("p", { class: "muted" }, h("span", { class: "desk-only" }, "or click to choose files · "), "HTML, PDF, Word (.docx), Markdown · up to 10 files, ", maxMb, " MB each"),
+    h("span", { class: "btn primary big dz-btn mob-only" }, "Choose files"),
     h("p", { class: "small muted" }, "No special template needed — upload the papers and question banks you already have."));
   dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("over"); });
   dz.addEventListener("dragleave", () => dz.classList.remove("over"));
@@ -203,10 +228,11 @@ async function viewUpload() {
       let problem = !fmt ? `Unsupported type .${ext} — use .html, .pdf, .docx or .md` : f.size > maxMb * 1e6 ? `Too large (limit ${maxMb} MB)` : f.size === 0 ? "Empty file" : "";
       list.append(h("div", { class: "file-item" + (problem ? " bad" : "") },
         h("span", { class: "badge b-fmt" }, fmt || ext || "?"),
-        h("div", { style: { flex: 1 } }, h("b", null, f.name), h("div", { class: "small muted" }, fmtBytes(f.size), problem ? " · " : "", problem ? h("span", { style: { color: "var(--err)" } }, problem) : "")),
-        h("button", { class: "btn sm ghost", onclick: () => { pendingFiles = pendingFiles.filter((x) => x !== f); drawList(); } }, "Remove")));
+        h("div", { class: "file-name", style: { flex: 1 } }, h("b", null, f.name), h("div", { class: "small muted" }, fmtBytes(f.size), problem ? " · " : "", problem ? h("span", { style: { color: "var(--err)" } }, problem) : "")),
+        h("button", { class: "btn sm ghost", "aria-label": `Remove ${f.name}`, onclick: () => { pendingFiles = pendingFiles.filter((x) => x !== f); drawList(); } }, "Remove")));
     }
     go.disabled = !pendingFiles.length;
+    go.textContent = pendingFiles.length > 1 ? `Process ${pendingFiles.length} documents →` : "Process documents →";
   }
   async function startUpload() {
     go.disabled = true;
@@ -239,7 +265,7 @@ async function viewUpload() {
     h("div", { class: "page-head" }, h("div", null, h("h1", null, "Turn existing papers into interactive examinations"),
       h("div", { class: "flow" }, ...["Upload", "Understand", "Extract", "Structure", "Review", "Generate exam"].flatMap((s, i) => (i ? ["→", h("b", null, s)] : [h("b", null, s)]))))),
     h("div", { class: "hero" },
-      h("div", { class: "panel" }, dz, input, list, h("div", { class: "row", style: { marginTop: "14px" } }, h("span", { class: "spacer" }), go)),
+      h("div", { class: "panel" }, dz, input, list, h("div", { class: "row upload-go", style: { marginTop: "14px" } }, h("span", { class: "spacer" }), go)),
       h("div", { class: "grid" },
         h("div", { class: "panel" }, h("h3", null, "Supported source formats"), fmtCards,
           h("p", { class: "small muted", style: { marginTop: "10px" } },
@@ -252,16 +278,16 @@ async function viewUpload() {
     recent.replaceChildren(h("h3", null, "Recent imports"));
     if (!r.exams.length) recent.append(h("p", { class: "muted small" }, "Nothing imported yet."));
     else recent.append(h("table", { class: "recent-table" },
-      h("tr", null, ["Examination", "Source document", "Questions", "Status", ""].map((t) => h("th", null, t))),
-      r.exams.slice(0, 15).map((e) => h("tr", null,
-        h("td", null, h("b", null, e.title), e.subject ? h("div", { class: "small muted" }, e.subject) : null),
-        h("td", null, h("span", { class: "badge b-fmt" }, e.format || "?"), " ", h("span", { class: "small" }, e.source || "")),
-        h("td", null, e.questions),
-        h("td", null, h("span", { class: "badge " + (e.status === "generated" ? "b-ok" : "b-info") }, e.status)),
-        h("td", null, h("div", { class: "row" },
+      h("thead", null, h("tr", null, ["Examination", "Source document", "Questions", "Status", ""].map((t) => h("th", null, t)))),
+      h("tbody", null, r.exams.slice(0, 15).map((e) => h("tr", null,
+        h("td", { class: "rt-title" }, h("b", null, e.title), e.subject ? h("div", { class: "small muted" }, e.subject) : null),
+        h("td", { class: "rt-src" }, h("span", { class: "badge b-fmt" }, e.format || "?"), " ", h("span", { class: "small" }, e.source || "")),
+        h("td", { class: "rt-q", "data-label": "Questions" }, e.questions),
+        h("td", { class: "rt-status" }, h("span", { class: "badge " + (e.status === "generated" ? "b-ok" : "b-info") }, e.status)),
+        h("td", { class: "rt-actions" }, h("div", { class: "row" },
           h("a", { class: "btn sm", href: `#/exam/${e.id}/edit` }, "Review"),
           h("a", { class: "btn sm", href: `#/exam/${e.id}/summary` }, "Summary"),
-          h("button", { class: "btn sm ghost danger", onclick: async () => { if (confirm(`Delete the draft "${e.title}"?`)) { await api(`/api/exams/${e.id}`, { method: "DELETE" }); viewUpload(); } } }, "Delete")))))));
+          h("button", { class: "btn sm ghost danger", onclick: async () => { if (confirm(`Delete the draft "${e.title}"?`)) { await api(`/api/exams/${e.id}`, { method: "DELETE" }); viewUpload(); } } }, "Delete"))))))));
   } catch (e) { recent.replaceChildren(h("p", { class: "muted" }, e.message)); }
 }
 
@@ -273,10 +299,27 @@ async function viewProcessing(ids) {
   const wrap = h("div", { class: "grid" });
   $app.replaceChildren(h("div", { class: "page-head" }, h("div", null, h("h1", null, "Processing documents"),
     h("p", null, "Each document goes through the same pipeline: validate → identify format → format-specific parsing → question extraction → validation → exam template."))), wrap);
+  const last = {};   // last good state of each job, kept while the server is unreachable
+  let downSince = 0;
   const tick = async () => {
-    const jobs = await Promise.all(ids.map((id) => api(`/api/jobs/${id}`).catch((e) => ({ id, status: "failed", error: e.message.includes("404") || e.message.includes("not found") ? "This processing job is no longer in memory (the server was restarted). Upload the file again." : e.message, stages: [], log: [] }))));
+    let unreachable = false;
+    const jobs = await Promise.all(ids.map((id) => api(`/api/jobs/${id}`).catch((e) => {
+      if (UNAVAILABLE.has(e.status)) {
+        unreachable = true;
+        return { ...(last[id] || { id, stages: [], log: [] }), status: "running", phase: "Waiting for the server", unreachable: true };
+      }
+      return { id, status: "failed", phase: "Failed", error_code: e.status === 404 ? "job_not_found" : "request_failed",
+        error: e.status === 404 ? "This processing job is not known to the server (it may have been cleared by a redeploy). Upload the file again." : e.message, stages: [], log: [] };
+    })));
+    jobs.forEach((j) => { if (!j.unreachable) last[j.id] = j; });
+    downSince = unreachable ? downSince || Date.now() : 0;
+    // give a restarting server up to 3 minutes before giving up
+    if (unreachable && Date.now() - downSince > 180000) {
+      jobs.forEach((j) => { if (j.unreachable) Object.assign(j, { status: "failed", phase: "Failed", error_code: "server_unavailable",
+        error: "The server stopped responding for more than 3 minutes while processing this document. Reload the page later and upload the file again." }); });
+    }
     wrap.replaceChildren(...jobs.map(jobCard));
-    if (jobs.some((j) => j.status === "queued" || j.status === "running")) pollTimer = setTimeout(tick, 500);
+    if (jobs.some((j) => j.status === "queued" || j.status === "running")) pollTimer = setTimeout(tick, unreachable ? 3000 : 700);
     else if (jobs.length === 1 && jobs[0].status === "done") { state.lastExamId = jobs[0].exam_id; sessionStorage.setItem("lastExamId", jobs[0].exam_id); renderStepper("processing"); }
   };
   await tick();
@@ -286,22 +329,27 @@ function jobCard(j) {
   const st = j.stats || {};
   const head = h("div", { class: "row" },
     j.format ? h("span", { class: "badge b-fmt" }, j.format) : null,
-    h("h3", { style: { margin: 0 } }, j.filename || j.id),
+    h("h3", { class: "job-name", style: { margin: 0 } }, j.filename || j.id),
     j.size ? h("span", { class: "small muted" }, fmtBytes(j.size)) : null,
     h("span", { class: "spacer" }),
-    h("span", { class: "badge " + ({ done: "b-ok", failed: "b-err", running: "b-brand", queued: "b-info" }[j.status] || "b-info") },
-      { done: "✓ Extracted", failed: "✕ Failed", running: "● Processing…", queued: "Queued" }[j.status] || j.status));
+    h("span", { class: "badge " + (j.unreachable ? "b-warn" : { done: "b-ok", failed: "b-err", running: "b-brand", queued: "b-info" }[j.status] || "b-info") },
+      j.status === "running" && j.phase ? `● ${j.phase}…` : { done: "✓ Completed", failed: "✕ Failed", running: "● Processing…", queued: "Queued" }[j.status] || j.status));
   const stages = h("div", { class: "stages" }, (j.stages || []).map((s) => h("div", { class: "stage" },
     h("span", { class: `dot ${s.status}` }), h("b", null, s.name), h("span", { class: s.status === "failed" ? "" : "muted", style: s.status === "failed" ? { color: "var(--err)" } : null }, s.detail || (s.status === "pending" ? "waiting" : "")))));
   const out = h("div", { class: "panel job" }, head, stages);
-  if (j.status === "failed") out.append(h("div", { class: "issues" }, h("li", { class: "error" }, j.error)));
+  if (j.unreachable) out.append(h("div", { class: "issues" }, h("li", { class: "warning" }, "The server is not responding right now (it may be restarting). Still checking the status of this document…")));
+  const ERR_TITLES = { file_too_large: "File too large", unsupported_type: "Unsupported file type", empty_file: "Empty file", invalid_file: "File not accepted",
+    unreadable_document: "Document could not be read", page_limit: "Too many pages", ocr_memory: "OCR limit", memory_limit: "Memory limit", out_of_memory: "Out of memory",
+    timeout: "Processing time limit", interrupted: "Processing interrupted", internal_error: "Internal error", server_unavailable: "Server unavailable",
+    job_not_found: "Job not found", request_failed: "Request failed" };
+  if (j.status === "failed") out.append(h("div", { class: "issues" }, h("li", { class: "error" }, j.error_code && ERR_TITLES[j.error_code] ? h("b", null, `${ERR_TITLES[j.error_code]}: `) : null, j.error)));
   if (j.status === "done") {
     const a = st.answers || {};
-    out.append(h("div", { class: "stat-grid", style: { gridTemplateColumns: "repeat(5, 1fr)" } },
+    out.append(h("div", { class: "stat-grid sg-5" },
       statBox(st.total_questions, "questions identified"), statBox(Object.keys(st.by_type || {}).length, "question types"),
       statBox(a.extracted, "answer keys from source"), statBox((a.missing || 0) + (a.uncertain || 0), "answers missing / uncertain"),
       statBox((st.validation?.needs_review || 0) + (st.validation?.error || 0), "need teacher review")),
-      h("div", { class: "row" }, h("a", { class: "btn primary", href: `#/exam/${j.exam_id}/edit` }, "Review & edit questions →"),
+      h("div", { class: "row job-actions" }, h("a", { class: "btn primary", href: `#/exam/${j.exam_id}/edit` }, "Review & edit questions →"),
         h("a", { class: "btn", href: `#/exam/${j.exam_id}/summary` }, "Processing summary"),
         h("a", { class: "btn", href: `#/exam/${j.exam_id}/config` }, "Configure & generate")));
   }
@@ -384,6 +432,9 @@ function drawEditor(exam) {
         statBox(st.validation?.error, "errors", () => setFilterUI("status", "error")),
         statBox(pct(st.avg_confidence), "avg confidence"),
         statBox(st.low_confidence, "low confidence", () => setFilterUI("status", "lowconf")))),
+    // secondary panels: always open beside the list on wide screens, collapsible above it on narrow ones
+    h("details", { class: "side-more", open: WIDE_EDITOR.matches }, h("summary", null, "Question types, answer keys & extraction notes"),
+    h("div", { class: "side-more-body" },
     h("div", { class: "panel" }, h("h4", null, "Questions by type"),
       Object.entries(st.by_type || {}).sort((a, b) => b[1] - a[1]).map(([t, n]) => h("div", { class: "type-row", style: { cursor: "pointer" }, onclick: () => setFilterUI("type", t) },
         h("div", null, h("div", null, TYPE_LABELS[t] || t), h("div", { class: "bar" }, h("span", { style: { width: `${(100 * n) / Math.max(1, st.total_questions)}%` } }))), h("b", null, n)))),
@@ -392,7 +443,7 @@ function drawEditor(exam) {
       h("p", { class: "small muted", style: { marginTop: "8px" } }, "Answers are only ever taken from the source document or set by you. Missing answers are never guessed.")),
     exam.import_report?.warnings?.length ? h("div", { class: "panel" }, h("h4", null, "Extraction notes"),
       h("ul", { class: "issues" }, exam.import_report.warnings.slice(0, 12).map((w) => h("li", { class: "info" }, w))),
-      exam.import_report.unrecognised?.length ? h("p", { class: "small", style: { color: "var(--warn)" } }, `${exam.import_report.unrecognised.length} piece(s) of content could not be placed — see the summary.`) : null) : null);
+      exam.import_report.unrecognised?.length ? h("p", { class: "small", style: { color: "var(--warn)" } }, `${exam.import_report.unrecognised.length} piece(s) of content could not be placed — see the summary.`) : null) : null)));
 
   const fSearch = h("input", { type: "search", placeholder: "Search question text…", value: ed.filter.q, oninput: (e) => setFilter("q", e.target.value) });
   const fType = h("select", { onchange: (e) => setFilter("type", e.target.value) }, h("option", { value: "" }, "All types"),
@@ -405,14 +456,27 @@ function drawEditor(exam) {
   function setFilterUI(k, v) { ed.filter[k] = v; ed.page = 0; drawEditor(state.exam); }
   function resetFilters() { ed.filter = { q: "", type: "", status: "", section: "" }; ed.page = 0; drawEditor(state.exam); }
 
+  // phones: a sticky strip of the questions on this page; tapping a number scrolls to that card
+  const strip = h("nav", { class: "qstrip mob-only", "aria-label": "Questions on this page" });
+  function drawStrip(slice, pageNo, pages) {
+    strip.replaceChildren(h("span", { class: "qstrip-page" }, `p. ${pageNo}/${pages}`), ...slice.map((q) => {
+      const vs = q.validation?.status || "needs_review";
+      return h("button", { class: `qchip st-${vs}`, title: `Question ${state.exam.questions.indexOf(q) + 1}`, onclick: () => {
+        const el = document.getElementById(`q-${q.id}`);
+        if (el) window.scrollTo({ top: el.getBoundingClientRect().top + window.scrollY - strip.offsetHeight - 10, behavior: "smooth" });
+      } }, state.exam.questions.indexOf(q) + 1);
+    }));
+  }
+
   function drawList() {
     const qs = filteredQuestions(state.exam);
     const pages = Math.max(1, Math.ceil(qs.length / ed.per));
     ed.page = Math.min(ed.page, pages - 1);
     const slice = qs.slice(ed.page * ed.per, (ed.page + 1) * ed.per);
+    drawStrip(slice, ed.page + 1, pages);
     const pager = () => h("div", { class: "pager" },
       h("button", { class: "btn sm", disabled: ed.page === 0, onclick: () => { ed.page--; drawList(); window.scrollTo(0, 0); } }, "‹ Prev"),
-      h("span", { class: "small muted" }, `Page ${ed.page + 1} of ${pages} · ${qs.length} question(s) shown of ${state.exam.questions.length}`),
+      h("span", { class: "small muted pager-info" }, `Page ${ed.page + 1} of ${pages} · ${qs.length} question(s) shown of ${state.exam.questions.length}`),
       h("button", { class: "btn sm", disabled: ed.page >= pages - 1, onclick: () => { ed.page++; drawList(); window.scrollTo(0, 0); } }, "Next ›"));
     listEl.replaceChildren(pager(), ...(slice.length ? slice.map((q) => questionCard(q, secs)) : [h("div", { class: "empty" }, "No questions match these filters.")]), qs.length > ed.per ? pager() : "");
   }
@@ -423,13 +487,15 @@ function drawEditor(exam) {
       h("p", null, "Check what was extracted, correct anything uncertain and confirm answer keys. Nothing is published until you generate the exam.")),
       h("span", { class: "spacer" }), h("a", { class: "btn", href: `#/exam/${exam.id}/summary` }, "Processing summary")),
     h("div", { class: "editor-layout" }, side,
-      h("section", null,
+      h("section", { class: "editor-main" },
         h("div", { class: "filters" }, fSearch, fType, fStatus, fSection, h("span", { class: "spacer" }),
           h("button", { class: "btn", onclick: () => addQuestion() }, "+ Add question")),
+        strip,
         listEl,
         h("div", { class: "savebar" }, saveState, h("span", { class: "spacer" }),
-          h("button", { class: "btn", onclick: async () => { await saveExam(); drawEditor(state.exam); } }, "Save & re-validate"),
-          h("button", { class: "btn primary", onclick: async () => { if (state.dirty) await saveExam(true); location.hash = `#/exam/${exam.id}/config`; } }, "Continue to configuration →")))));
+          h("button", { class: "btn", onclick: async () => { await saveExam(); drawEditor(state.exam); } }, h("span", { class: "desk-only" }, "Save & re-validate"), h("span", { class: "mob-only" }, "Save")),
+          h("button", { class: "btn primary", onclick: async () => { if (state.dirty) await saveExam(true); location.hash = `#/exam/${exam.id}/config`; } },
+            h("span", { class: "desk-only" }, "Continue to configuration →"), h("span", { class: "mob-only" }, "Configure →"))))));
   drawList();
 
   function addQuestion() {
@@ -508,7 +574,7 @@ function questionView(q, lang = null) {
   const issues = (q.validation?.issues || []);
   if (issues.length) box.append(h("ul", { class: "issues" }, issues.map((i) => h("li", { class: i.severity }, i.message))));
   const s = q.source || {};
-  box.append(h("div", { class: "src" }, "Source: ", h("b", null, s.document || "?"), s.page ? ` · page ${s.page}` : "", s.locator ? ` · ${s.locator}` : "",
+  box.append(h("div", { class: "src" }, "Source: ", h("b", null, s.document || "?"), s.page ? ` · page ${s.page}` : "", s.locator && s.locator !== `page ${s.page}` ? ` · ${s.locator}` : "",
     q.answer.note ? h("div", null, "Answer evidence: ", q.answer.raw ? h("span", { class: "mono" }, q.answer.raw, " ") : "", "— ", q.answer.note) : null,
     s.excerpt ? h("details", null, h("summary", null, "Raw source excerpt"), h("div", { class: "mono" }, s.excerpt)) : null));
   return box;
@@ -533,10 +599,11 @@ function questionCard(q, secs) {
     h("span", { class: "small muted" }, `${q.marks} mark${q.marks === 1 ? "" : "s"}`),
     q.section_id && secs[q.section_id] ? h("span", { class: "small muted", title: secs[q.section_id].title }, "· ", secs[q.section_id].title.slice(0, 28)) : null,
     h("span", { class: "spacer" }),
-    h("button", { class: "btn sm ghost", title: "Move up", disabled: idx === 0, onclick: () => move(-1) }, "↑"),
-    h("button", { class: "btn sm ghost", title: "Move down", disabled: idx === exam.questions.length - 1, onclick: () => move(1) }, "↓"),
-    h("button", { class: "btn sm" + (isOpen ? " primary" : ""), onclick: () => { isOpen ? ed.open.delete(q.id) : ed.open.add(q.id); redraw(); } }, isOpen ? "Done" : "Edit"),
-    h("button", { class: "btn sm ghost danger", onclick: () => { if (confirm("Delete this question?")) { exam.questions.splice(exam.questions.indexOf(q), 1); markDirty(); card.remove(); } } }, "Delete"));
+    h("span", { class: "qactions" },
+      h("button", { class: "btn sm ghost", title: "Move up", "aria-label": "Move question up", disabled: idx === 0, onclick: () => move(-1) }, "↑"),
+      h("button", { class: "btn sm ghost", title: "Move down", "aria-label": "Move question down", disabled: idx === exam.questions.length - 1, onclick: () => move(1) }, "↓"),
+      h("button", { class: "btn sm" + (isOpen ? " primary" : ""), "aria-expanded": isOpen ? "true" : "false", onclick: () => { isOpen ? ed.open.delete(q.id) : ed.open.add(q.id); redraw(); } }, isOpen ? "Done" : "Edit"),
+      h("button", { class: "btn sm ghost danger", onclick: () => { if (confirm("Delete this question?")) { exam.questions.splice(exam.questions.indexOf(q), 1); markDirty(); card.remove(); } } }, "Delete")));
   card.append(head, questionView(q));
   if (isOpen) card.append(editBox(q, redraw));
 
@@ -568,7 +635,7 @@ function richArea(value, onchange, rows = 3) {
   ta.addEventListener("input", () => { onchange(ta.value); prev.replaceChildren(richNode(ta.value)); });
   return h("div", { class: "grid", style: { gap: "4px" } },
     h("div", { class: "toolbar" }, h("button", { class: "btn sm", type: "button", onclick: () => wrapSel("sub") }, "X₂ sub"), h("button", { class: "btn sm", type: "button", onclick: () => wrapSel("sup") }, "X² sup"),
-      h("button", { class: "btn sm", type: "button", onclick: () => wrapSel("b") }, "B"), h("span", { class: "small muted" }, " formatting tags such as <sub>, <sup>, <b> are kept; everything else is stripped")),
+      h("button", { class: "btn sm", type: "button", "aria-label": "Bold", onclick: () => wrapSel("b") }, "B"), h("span", { class: "small muted toolbar-hint" }, " formatting tags such as <sub>, <sup>, <b> are kept; everything else is stripped")),
     ta, h("div", { class: "small muted" }, "Preview:"), prev);
 }
 
@@ -620,9 +687,9 @@ function editBox(q, redraw) {
           } });
         optWrap.append(h("div", { class: "opt-edit" }, sel, h("b", null, o.label),
           h("input", { type: "text", value: o.text, oninput: (e) => { o.text = e.target.value; change(); } }),
-          h("div", { class: "row" },
-            h("button", { class: "btn sm ghost", disabled: i === 0, onclick: () => { [q.options[i - 1], q.options[i]] = [q.options[i], q.options[i - 1]]; relabel(); change(); drawOpts(); } }, "↑"),
-            h("button", { class: "btn sm ghost danger", onclick: () => { q.options.splice(i, 1); q.answer.option_ids = q.answer.option_ids.filter((x) => x !== o.id); relabel(); change(); drawOpts(); } }, "✕"))));
+          h("div", { class: "row opt-actions" },
+            h("button", { class: "btn sm ghost", "aria-label": `Move option ${o.label} up`, disabled: i === 0, onclick: () => { [q.options[i - 1], q.options[i]] = [q.options[i], q.options[i - 1]]; relabel(); change(); drawOpts(); } }, "↑"),
+            h("button", { class: "btn sm ghost danger", "aria-label": `Remove option ${o.label}`, onclick: () => { q.options.splice(i, 1); q.answer.option_ids = q.answer.option_ids.filter((x) => x !== o.id); relabel(); change(); drawOpts(); } }, "✕"))));
       });
       optWrap.append(h("div", { class: "row" },
         h("button", { class: "btn sm", onclick: () => { q.options.push({ id: newId("opt"), label: LETTERS[q.options.length] || String(q.options.length + 1), text: "", translations: {} }); change(); drawOpts(); } }, "+ Add option"),
@@ -644,7 +711,7 @@ function editBox(q, redraw) {
       for (let i = 0; i < n; i++) {
         const pairSel = q.options.length ? null : h("select", { onchange: (e) => { if (e.target.value === "") delete q.answer.pairs[i]; else q.answer.pairs[i] = +e.target.value; teacherSetAnswer(q); change(); } },
           h("option", { value: "" }, "correct match…"), q.match.right.map((r, j) => h("option", { value: j, selected: q.answer.pairs[i] === j }, `${j + 1}. ${plain(r).slice(0, 30)}`)));
-        mw.append(h("div", { class: "row" }, h("b", null, LETTERS[i] || i + 1),
+        mw.append(h("div", { class: "row match-edit" }, h("b", null, LETTERS[i] || i + 1),
           h("input", { type: "text", style: { flex: 1 }, value: plain(q.match.left[i] || ""), oninput: (e) => { q.match.left[i] = e.target.value; change(); } }),
           h("b", null, i + 1),
           h("input", { type: "text", style: { flex: 1 }, value: plain(q.match.right[i] || ""), oninput: (e) => { q.match.right[i] = e.target.value; change(); } }),
@@ -662,8 +729,10 @@ function editBox(q, redraw) {
         onchange: () => { q.answer.option_ids = [v]; teacherSetAnswer(q); change(); redraw(); } }), v === "true" ? "True" : "False")),
       h("button", { class: "btn sm ghost", onclick: () => { q.answer.option_ids = []; teacherSetAnswer(q); change(); redraw(); } }, "Clear")));
   }
-  if (["fill_blank", "short_answer", "long_answer", "case_based", "image_based", "unclassified"].includes(q.type)) {
-    box.append(h("label", { class: "field" }, q.type === "fill_blank" ? "Accepted answers (separate alternatives with |) — used for automatic marking" : "Model answer (optional, shown to the teacher when marking)",
+  if (["fill_blank", "numerical", "short_answer", "long_answer", "case_based", "image_based", "unclassified"].includes(q.type)) {
+    box.append(h("label", { class: "field" }, q.type === "fill_blank" ? "Accepted answers (separate alternatives with |) — used for automatic marking"
+      : q.type === "numerical" ? "Correct value with unit, e.g. 3 A (the value after the last “=” is used; a different value goes to the teacher)"
+      : "Model answer (optional, shown to the teacher when marking)",
       h("input", { type: "text", value: (q.answer.text || []).join(" | "), onchange: (e) => { q.answer.text = e.target.value.split("|").map((s) => s.trim()).filter(Boolean); teacherSetAnswer(q); change(); redraw(); } })));
   }
   if (exam.passages.length) {
@@ -691,6 +760,8 @@ async function viewConfig(id) {
   const included = new Set(s.included_sections.length ? s.included_sections : exam.sections.map((x) => x.id));
   const f = {
     title: h("input", { type: "text", value: exam.title }), subject: h("input", { type: "text", value: exam.subject }),
+    institution: h("input", { type: "text", value: exam.institution || "", placeholder: "not in the source" }),
+    level: h("input", { type: "text", value: exam.academic_level || "", placeholder: "e.g. Grade 12" }),
     duration: h("input", { type: "number", min: 1, value: exam.duration_minutes }),
     total: h("input", { type: "number", min: 0, value: exam.total_marks ?? "", placeholder: `computed: ${st.computed_total_marks}` }),
     instructions: h("textarea", { rows: 5, value: exam.instructions }),
@@ -702,6 +773,7 @@ async function viewConfig(id) {
   };
   const secBoxes = exam.sections.map((sec) => h("label", { class: "check" }, h("input", { type: "checkbox", value: sec.id, checked: included.has(sec.id) }), `${sec.title} `, h("span", { class: "muted small" }, `(${secCount[sec.id] || 0})`)));
   const readiness = h("div");
+  const genInfo = h("div", { class: "small genbar-info" });
   function computeReadiness() {
     const inc = exam.sections.length ? new Set(secBoxes.map((l) => l.querySelector("input")).filter((i) => i.checked).map((i) => i.value)) : null;
     const pool = exam.questions.filter((q) => !inc || !exam.sections.length || inc.has(q.section_id));
@@ -711,7 +783,9 @@ async function viewConfig(id) {
     const n = lim ? Math.min(lim, usable) : usable;
     const noKey = pool.filter((q) => OBJECTIVE.has(q.type) && !["extracted", "teacher_confirmed"].includes(q.answer.status)).length;
     const subj = pool.filter((q) => !OBJECTIVE.has(q.type)).length;
-    setKids(readiness, h("div", { class: "stat-grid", style: { gridTemplateColumns: "repeat(2, 1fr)" } },
+    genInfo.textContent = n === 0 ? "No questions available" : `${n} question${n === 1 ? "" : "s"} ready${errs.length ? ` · ${errs.length} excluded` : ""}`;
+    genInfo.style.color = n === 0 ? "var(--err)" : "";
+    setKids(readiness, h("div", { class: "stat-grid sg-2" },
       statBox(n, "questions in the generated exam"), statBox(errs.length, "excluded (validation errors)"),
       statBox(noKey, "objective without trusted key → manual marking"), statBox(subj, "subjective → teacher evaluation")),
       errs.length ? h("p", { class: "small", style: { color: "var(--err)" } }, `${errs.length} question(s) have validation errors and will be left out. Fix them in the editor to include them.`) : null,
@@ -723,6 +797,8 @@ async function viewConfig(id) {
   function collect() {
     exam.title = f.title.value.trim() || exam.title;
     exam.subject = f.subject.value.trim();
+    exam.institution = f.institution.value.trim();
+    exam.academic_level = f.level.value.trim();
     exam.duration_minutes = Math.max(1, parseInt(f.duration.value) || 60);
     exam.total_marks = f.total.value === "" ? null : parseFloat(f.total.value);
     exam.instructions = f.instructions.value;
@@ -738,17 +814,22 @@ async function viewConfig(id) {
     s.included_sections = chosen.length === exam.sections.length ? [] : chosen;
     state.dirty = true;
   }
-  const genBtn = h("button", { class: "btn primary big", onclick: async () => {
+  // the same action is offered in the readiness panel (wide screens) and in a sticky bottom bar (phones)
+  const genBtns = [];
+  const setGen = (busy) => genBtns.forEach((b) => { b.disabled = busy; b.textContent = busy ? "Generating…" : "Generate Examination"; });
+  async function generate() {
     collect();
-    genBtn.disabled = true; genBtn.textContent = "Generating…";
+    setGen(true);
     try {
       await saveExam(true);
       const paper = await api(`/api/exams/${exam.id}/generate`, { method: "POST" });
       sessionStorage.setItem("lastPaper", paper.paper_id);
       sessionStorage.removeItem(`exam-state-${paper.paper_id}`);
       location.hash = `#/paper/${paper.paper_id}`;
-    } catch (e) { toast(e.message, true); genBtn.disabled = false; genBtn.textContent = "Generate Examination"; }
-  } }, "Generate Examination");
+    } catch (e) { toast(e.message, true); setGen(false); }
+  }
+  const genButton = () => { const b = h("button", { class: "btn primary big", onclick: generate }, "Generate Examination"); genBtns.push(b); return b; };
+  const genBtn = genButton();
 
   $app.replaceChildren(
     h("div", { class: "page-head" }, h("div", null, h("h1", null, "Examination configuration"), h("p", null, "Settings for the student-facing examination generated from the reviewed content.")),
@@ -757,7 +838,12 @@ async function viewConfig(id) {
       h("div", { class: "panel grid" },
         h("h3", null, "Examination details"),
         h("label", { class: "field" }, "Examination title", f.title),
+        h("div", { class: "grid cols-2" }, h("label", { class: "field" }, "Institution", f.institution), h("label", { class: "field" }, "Academic level", f.level)),
         h("div", { class: "grid cols-2" }, h("label", { class: "field" }, "Subject", f.subject), h("label", { class: "field" }, "Duration (minutes)", f.duration)),
+        (exam.metadata && (exam.metadata.subtitle || exam.metadata.candidate_fields.length || Object.keys(exam.metadata.fields).length))
+          ? h("div", { class: "small muted" }, "From the paper header: ",
+            [exam.metadata.subtitle, ...Object.entries(exam.metadata.fields).map(([k, v]) => `${k}: ${v}`),
+              exam.metadata.candidate_fields.length ? `candidate fields: ${exam.metadata.candidate_fields.join(", ")}` : ""].filter(Boolean).join(" · ")) : null,
         h("div", { class: "grid cols-2" }, h("label", { class: "field" }, `Total marks (declared; computed from questions: ${st.computed_total_marks})`, f.total),
           h("label", { class: "field" }, "Default language", f.lang)),
         h("label", { class: "field" }, "Instructions for students", f.instructions)),
@@ -771,7 +857,13 @@ async function viewConfig(id) {
           h("label", { class: "check" }, f.showRes, "Show score and correct answers after submission"),
           exam.languages.length > 1 ? h("label", { class: "check" }, f.langSwitch, `Allow students to switch language (${exam.languages.map((l) => LANG_NAMES[l] || l).join(" / ")})`) : null),
         h("div", { class: "panel" }, h("h3", null, "Readiness"), readiness,
-          h("div", { class: "row", style: { marginTop: "12px" } }, h("span", { class: "spacer" }), genBtn)))));
+          h("div", { class: "row desk-only", style: { marginTop: "12px" } }, h("span", { class: "spacer" }), genBtn)),
+        (exam.teacher_material || []).length ? h("details", { class: "panel" },
+          h("summary", null, h("b", null, `Teacher-only material from the source (${exam.teacher_material.length})`), h("span", { class: "small muted" }, " — never included in the student exam")),
+          exam.teacher_material.map((m) => h("div", { style: { marginTop: "10px" } },
+            h("div", { class: "small" }, h("span", { class: "badge b-info" }, m.kind.replace("_", " ")), " ", m.title || ""),
+            m.text ? richNode(m.text, "div") : null))) : null)),
+    h("div", { class: "genbar mob-only" }, genInfo, genButton()));
 }
 
 // ============================================================ STUDENT EXAM ===
@@ -803,16 +895,18 @@ async function viewPaper(paperId) {
   }
   function exitPreview() { clearInterval(timerInt); document.querySelector(".exam-shell")?.remove(); location.hash = `#/exam/${paper.exam_id}/config`; }
   function topBar(extra) {
-    return h("div", { class: "exam-top" }, h("div", null, h("div", { class: "t" }, paper.title), h("div", { class: "small muted" }, [paper.subject, `${qs.length} questions`, `${paper.total_marks} marks`].filter(Boolean).join(" · "))),
-      h("span", { class: "spacer" }), extra, h("span", { class: "badge b-info", title: "This is a preview; the controlled examination environment is not part of this demo." }, "Preview mode"),
-      h("button", { class: "btn sm", onclick: exitPreview }, "Exit preview"));
+    return h("div", { class: "exam-top" }, h("div", { class: "exam-title" }, h("div", { class: "t" }, paper.title),
+      h("div", { class: "small muted exam-meta" }, h("span", { class: "exam-mob" }, "Preview · "), [paper.subject, `${qs.length} questions`, `${paper.total_marks} marks`].filter(Boolean).join(" · "))),
+      h("span", { class: "spacer" }), extra, h("span", { class: "badge b-info exam-badge", title: "This is a preview; the controlled examination environment is not part of this demo." }, "Preview mode"),
+      h("button", { class: "btn sm exam-exit", onclick: exitPreview }, h("span", { class: "exam-desk" }, "Exit preview"), h("span", { class: "exam-mob" }, "Exit")));
   }
-  function langSwitch(onchange) {
+  function langSwitch(onchange, cls = "") {
     if (paper.languages.length < 2 || !paper.allow_language_switch) return null;
     const opts = [...paper.languages, "both"];
-    const wrap = h("div", { class: "lang-switch" }, opts.map((l) => h("button", { class: S.lang === l ? "on" : "", "data-lang": l, onclick: () => {
+    const wrap = h("div", { class: ("lang-switch " + cls).trim(), role: "group", "aria-label": "Question language" }, opts.map((l) => h("button", { class: S.lang === l ? "on" : "", "data-lang": l, "aria-pressed": S.lang === l ? "true" : "false", onclick: () => {
       S.lang = l; persist();
-      wrap.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.lang === l));
+      // there may be two switches (header on wide screens, above the question on phones): keep both in step
+      document.querySelectorAll(".exam-shell .lang-switch button").forEach((b) => { b.classList.toggle("on", b.dataset.lang === l); b.setAttribute("aria-pressed", b.dataset.lang === l ? "true" : "false"); });
       onchange();
     } }, l === "both" ? "Both" : LANG_NAMES[l] || l)));
     return wrap;
@@ -829,13 +923,13 @@ async function viewPaper(paperId) {
 
   function startScreen() {
     const instr = paper.instructions ? h("div", { style: { whiteSpace: "pre-wrap" } }, paper.instructions) : h("p", { class: "muted" }, "No special instructions.");
-    shell(topBar(), h("div", { style: { overflow: "auto" } }, h("div", { class: "panel start-card" },
+    shell(topBar(), h("div", { class: "exam-scroll", style: { overflow: "auto" } }, h("div", { class: "panel start-card" },
       h("h1", null, paper.title), h("p", { class: "muted" }, paper.subject),
-      h("div", { class: "stat-grid", style: { gridTemplateColumns: "repeat(4, 1fr)" } }, statBox(qs.length, "questions"), statBox(paper.total_marks, "marks"), statBox(`${paper.duration_minutes} min`, "duration"),
+      h("div", { class: "stat-grid sg-4" }, statBox(qs.length, "questions"), statBox(paper.total_marks, "marks"), statBox(`${paper.duration_minutes} min`, "duration"),
         statBox(paper.negative_marking.enabled ? `−${paper.negative_marking.per_wrong}` : "none", "negative marking")),
       h("h3", { style: { marginTop: "16px" } }, "Instructions"), instr,
       h("p", { class: "small muted" }, `Generated from “${paper.source_document}” (${(paper.source_format || "").toUpperCase()}). Every question below is taken from that document.`),
-      h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn primary big", onclick: () => { S.started = Date.now(); persist(); runExam(); } }, "Start examination")))));
+      h("div", { class: "row start-go" }, h("span", { class: "spacer" }), h("button", { class: "btn primary big", onclick: () => { S.started = Date.now(); persist(); runExam(); } }, "Start examination")))));
   }
 
   function isAnswered(q) {
@@ -847,14 +941,21 @@ async function viewPaper(paperId) {
   }
 
   function runExam() {
-    const timerEl = h("span", { class: "timer" }, "--:--");
+    const timerEl = h("span", { class: "timer", role: "timer", "aria-label": "Time remaining" }, "--:--");
     const qMain = h("div", { class: "qpane-main" });
     const qHead = h("div", { class: "qpane-head" });
-    const palette = h("div", { class: "palette" });
+    const palette = h("div", { class: "palette", id: "exam-palette" });
     const progress = h("span");
     const foot = h("div", { class: "qpane-foot" });
-    shell(topBar(h("div", { class: "row" }, langSwitch(() => draw()), timerEl)),
-      h("div", { class: "exam-body" }, h("div", { class: "qpane" }, qHead, qMain, foot), palette));
+    // phones / small screens: the palette is a pull-up drawer opened from the bottom bar
+    const palBackdrop = h("div", { class: "pal-backdrop", onclick: () => setPal(false) });
+    const sh = shell(topBar(h("div", { class: "row exam-tools" }, langSwitch(() => draw(), "exam-desk"), timerEl)),
+      h("div", { class: "exam-body" }, langSwitch(() => draw(), "exam-mob lang-row"), h("div", { class: "qpane" }, qHead, qMain, foot), palette), palBackdrop);
+    function setPal(open) {
+      sh.classList.toggle("pal-open", open);
+      sh.querySelectorAll(".pal-toggle").forEach((b) => b.setAttribute("aria-expanded", open ? "true" : "false"));
+      if (open) palette.querySelector(".pal.current")?.focus({ preventScroll: true });
+    }
 
     const endAt = S.started + paper.duration_minutes * 60000;
     const tick = () => {
@@ -868,7 +969,11 @@ async function viewPaper(paperId) {
     timerInt = setInterval(tick, 1000);
 
     function setResp(q, v) { S.resp[q.id] = v; persist(); drawPalette(); }
-    function go(i) { S.cur = Math.max(0, Math.min(qs.length - 1, i)); persist(); draw(); }
+    function go(i) {
+      S.cur = Math.max(0, Math.min(qs.length - 1, i)); persist(); setPal(false); draw();
+      // start each question at its top (the shell scrolls on phones, the question pane on wide screens)
+      sh.scrollTop = 0; qMain.scrollTop = 0;
+    }
 
     function draw() {
       const q = qs[S.cur];
@@ -896,13 +1001,24 @@ async function viewPaper(paperId) {
         qMain.append(g);
       }
       qMain.append(h("div", { style: { marginTop: "14px" } }, answerWidget(q)));
-      qMain.append(h("div", { class: "src", style: { marginTop: "18px" } }, "Source: ", q.source.document, q.source.page ? ` · page ${q.source.page}` : "", q.source.locator ? ` · ${q.source.locator}` : ""));
+      const toggleMark = () => { S.marked[q.id] = !S.marked[q.id]; persist(); drawPalette(); draw(); };
+      const clearResp = () => { delete S.resp[q.id]; persist(); draw(); drawPalette(); };
+      // phones: review / clear sit under the answers so the sticky bar only holds navigation
+      qMain.append(h("div", { class: "row q-tools exam-mob" },
+        h("button", { class: "btn" + (S.marked[q.id] ? " marked-on" : ""), "aria-pressed": S.marked[q.id] ? "true" : "false", onclick: toggleMark }, S.marked[q.id] ? "★ Marked for review" : "☆ Mark for review"),
+        h("button", { class: "btn ghost", onclick: clearResp }, "Clear response")));
+      qMain.append(h("div", { class: "src", style: { marginTop: "18px" } }, "Source: ", q.source.document, q.source.page ? ` · page ${q.source.page}` : "", q.source.locator && q.source.locator !== `page ${q.source.page}` ? ` · ${q.source.locator}` : ""));
+      const answered = qs.filter(isAnswered).length;
       foot.replaceChildren(
-        h("button", { class: "btn", disabled: S.cur === 0, onclick: () => go(S.cur - 1) }, "‹ Previous"),
-        h("button", { class: "btn", onclick: () => { S.marked[q.id] = !S.marked[q.id]; persist(); drawPalette(); draw(); } }, S.marked[q.id] ? "★ Unmark review" : "☆ Mark for review"),
-        h("button", { class: "btn ghost", onclick: () => { delete S.resp[q.id]; persist(); draw(); drawPalette(); } }, "Clear response"),
+        h("div", { class: "mini-progress exam-mob", "aria-hidden": "true" }, h("span", { style: { width: `${(100 * answered) / qs.length}%` } })),
+        h("button", { class: "btn nav-prev", disabled: S.cur === 0, onclick: () => go(S.cur - 1) }, "‹ Previous"),
+        h("button", { class: "btn exam-desk", onclick: toggleMark }, S.marked[q.id] ? "★ Unmark review" : "☆ Mark for review"),
+        h("button", { class: "btn ghost exam-desk", onclick: clearResp }, "Clear response"),
         h("span", { class: "spacer" }),
-        S.cur < qs.length - 1 ? h("button", { class: "btn primary", onclick: () => go(S.cur + 1) }, "Save & next ›") : h("button", { class: "btn primary", onclick: () => submit(false) }, "Finish & submit"));
+        h("button", { class: "btn pal-toggle exam-mob", "aria-controls": "exam-palette", "aria-expanded": "false", onclick: () => setPal(!sh.classList.contains("pal-open")) },
+          h("b", null, `${S.cur + 1}`), h("span", { class: "muted" }, ` / ${qs.length}`), h("span", { class: "pal-toggle-sub" }, `${answered} answered`)),
+        S.cur < qs.length - 1 ? h("button", { class: "btn primary nav-next", onclick: () => go(S.cur + 1) }, h("span", { class: "exam-desk" }, "Save & next ›"), h("span", { class: "exam-mob" }, "Next ›"))
+          : h("button", { class: "btn primary nav-next", onclick: () => submit(false) }, h("span", { class: "exam-desk" }, "Finish & submit"), h("span", { class: "exam-mob" }, "Submit")));
       drawPalette();
     }
 
@@ -928,12 +1044,19 @@ async function viewPaper(paperId) {
       }
       if (q.type === "match_following" && q.match) {
         const cur = typeof r === "object" && r ? { ...r } : {};
-        return h("div", { class: "grid", style: { gap: "8px" } }, q.match.left.map((l, i) => h("div", { class: "row" }, h("b", { style: { minWidth: "200px" } }, `${LETTERS[i]}. `, richNode(l, "span")), "→",
-          h("select", { style: { width: "auto", minWidth: "220px" }, onchange: (e) => { cur[i] = e.target.value; setResp(q, cur); } }, h("option", { value: "" }, "choose…"),
+        return h("div", { class: "grid", style: { gap: "8px" } }, q.match.left.map((l, i) => h("div", { class: "row match-ans" }, h("b", { class: "match-ans-l" }, `${LETTERS[i]}. `, richNode(l, "span")), h("span", { class: "match-ans-arrow", "aria-hidden": "true" }, "→"),
+          h("select", { class: "match-ans-sel", "aria-label": `Match for ${LETTERS[i]}`, onchange: (e) => { cur[i] = e.target.value; setResp(q, cur); } }, h("option", { value: "" }, "choose…"),
             q.match.right.map((rr, j) => h("option", { value: j, selected: String(cur[i]) === String(j) }, `${j + 1}. ${plain(rr)}`))))));
       }
       if (q.type === "fill_blank") {
         return h("input", { type: "text", placeholder: "Type your answer", value: r || "", style: { maxWidth: "420px" }, oninput: (e) => setResp(q, e.target.value) });
+      }
+      if (q.type === "numerical") {
+        const cur = r && typeof r === "object" ? { ...r } : { working: "", answer: "" };
+        const upd = (k) => (e) => { cur[k] = e.target.value; setResp(q, { ...cur }); };
+        return h("div", { class: "grid", style: { gap: "10px" } },
+          h("label", { class: "field" }, "Working", h("textarea", { rows: 4, placeholder: "Formula and working", value: cur.working || "", oninput: upd("working") })),
+          h("label", { class: "field" }, "Final answer (value and unit)", h("input", { type: "text", inputmode: "decimal", placeholder: "e.g. 3 A", value: cur.answer || "", style: { maxWidth: "260px" }, oninput: upd("answer") })));
       }
       return h("textarea", { rows: q.type === "long_answer" ? 10 : 4, placeholder: "Write your answer — it will be recorded for teacher evaluation", value: r || "", oninput: (e) => setResp(q, e.target.value) });
     }
@@ -943,13 +1066,20 @@ async function viewPaper(paperId) {
       const marked = qs.filter((q) => S.marked[q.id]).length;
       progress.replaceChildren();
       palette.replaceChildren(
+        h("div", { class: "row pal-head exam-mob" }, h("b", null, "Questions"), h("span", { class: "spacer" }), h("button", { class: "btn sm", onclick: () => setPal(false) }, "Close")),
         h("div", null, h("div", { class: "row small" }, h("b", null, `${answered} / ${qs.length} answered`), h("span", { class: "spacer" }), `${Math.round((100 * answered) / qs.length)}%`),
           h("div", { class: "progress", style: { marginTop: "6px" } }, h("span", { style: { width: `${(100 * answered) / qs.length}%` } }))),
-        h("div", { class: "pal-grid" }, qs.map((q, i) => h("button", { class: `pal ${isAnswered(q) ? "answered" : ""} ${S.marked[q.id] ? "marked" : ""} ${i === S.cur ? "current" : ""}`, title: TYPE_LABELS[q.type], onclick: () => go(i) }, i + 1))),
+        h("div", { class: "pal-grid" }, qs.map((q, i) => h("button", { class: `pal ${isAnswered(q) ? "answered" : ""} ${S.marked[q.id] ? "marked" : ""} ${i === S.cur ? "current" : ""}`, title: TYPE_LABELS[q.type],
+          "aria-label": `Question ${i + 1}, ${isAnswered(q) ? "answered" : "not answered"}${S.marked[q.id] ? ", marked for review" : ""}`, "aria-current": i === S.cur ? "true" : null, onclick: () => go(i) }, i + 1))),
         h("div", { class: "legend" }, h("div", null, h("span", { class: "sw", style: { background: "#3bb273" } }), `Answered (${answered})`),
           h("div", null, h("span", { class: "sw", style: { background: "#f4f6fa", border: "1px solid #cdd4e2" } }), `Not answered (${qs.length - answered})`),
           h("div", null, h("span", { class: "sw", style: { background: "#7a5af8" } }), `Marked for review (${marked})`)),
         h("button", { class: "btn primary", onclick: () => submit(false) }, "Submit examination"));
+      // the bottom bar's counters change while typing answers, which does not redraw the question
+      const mp = foot.querySelector(".mini-progress > span");
+      if (mp) mp.style.width = `${(100 * answered) / qs.length}%`;
+      const sub = foot.querySelector(".pal-toggle-sub");
+      if (sub) sub.textContent = `${answered} answered`;
     }
 
     function submit(auto) {
@@ -960,12 +1090,23 @@ async function viewPaper(paperId) {
           S.result = res; persist(); clearInterval(timerInt); showResult(res);
         } catch (e) { toast(e.message, true); }
       };
+      setPal(false);
       if (auto) return doSubmit();
-      const bg = h("div", { class: "modal-bg" }, h("div", { class: "modal" }, h("h2", null, "Submit examination?"),
-        h("div", { class: "stat-grid", style: { gridTemplateColumns: "repeat(3, 1fr)" } }, statBox(answered, "answered"), statBox(qs.length - answered, "not answered"), statBox(qs.filter((q) => S.marked[q.id]).length, "marked for review")),
+      // list what is still open, so the student can jump back to it from the confirmation
+      const jumpList = (label, idxs) => idxs.length ? h("div", { class: "jump-list" }, h("span", { class: "small muted" }, label),
+        h("div", { class: "row" }, idxs.slice(0, 40).map((i) => h("button", { class: "btn sm", onclick: () => { bg.remove(); go(i); } }, i + 1)), idxs.length > 40 ? h("span", { class: "small muted" }, `+${idxs.length - 40} more`) : null)) : null;
+      const unanswered = qs.map((q, i) => (isAnswered(q) ? -1 : i)).filter((i) => i >= 0);
+      const markedIdx = qs.map((q, i) => (S.marked[q.id] ? i : -1)).filter((i) => i >= 0);
+      const keep = h("button", { class: "btn", onclick: () => bg.remove() }, "Keep working");
+      const bg = h("div", { class: "modal-bg", onclick: (e) => { if (e.target === bg) bg.remove(); } }, h("div", { class: "modal", role: "dialog", "aria-modal": "true", "aria-labelledby": "submit-title" },
+        h("h2", { id: "submit-title" }, "Submit examination?"),
+        h("div", { class: "stat-grid sg-3" }, statBox(answered, "answered"), statBox(qs.length - answered, "not answered"), statBox(markedIdx.length, "marked for review")),
+        jumpList("Not answered — tap to go back:", unanswered), jumpList("Marked for review:", markedIdx),
         h("p", { class: "muted small" }, "You cannot change your answers after submitting."),
-        h("div", { class: "row" }, h("span", { class: "spacer" }), h("button", { class: "btn", onclick: () => bg.remove() }, "Keep working"), h("button", { class: "btn primary", onclick: () => { bg.remove(); doSubmit(); } }, "Submit now"))));
+        h("div", { class: "row modal-actions" }, h("span", { class: "spacer" }), keep, h("button", { class: "btn primary", onclick: () => { bg.remove(); doSubmit(); } }, "Submit now"))));
+      bg.addEventListener("keydown", (e) => { if (e.key === "Escape") bg.remove(); });
       document.body.append(bg);
+      keep.focus();
     }
     draw();
   }
@@ -976,6 +1117,7 @@ async function viewPaper(paperId) {
       if (v === undefined || v === null || v === "" || (Array.isArray(v) && !v.length)) return h("span", { class: "muted" }, "—");
       if (q.type === "true_false") return v === "true" ? "True" : "False";
       if (q.options.length) { const ids = Array.isArray(v) ? v : [v]; return q.options.map((o, i) => (ids.includes(o.id) ? LETTERS[i] : null)).filter(Boolean).join(", "); }
+      if (q.type === "numerical" && typeof v === "object") return [v.answer || "—", v.working ? ` (working: ${String(v.working).slice(0, 120)})` : ""].join("");
       if (q.type === "match_following" && typeof v === "object") return Object.entries(v).filter(([, x]) => x !== "").map(([l, r]) => `${LETTERS[+l]}→${+r + 1}`).join(", ");
       return String(v).slice(0, 140);
     };
@@ -990,28 +1132,28 @@ async function viewPaper(paperId) {
       return Array.isArray(c) ? c.join(" / ") : String(c);
     };
     const STATUS = { correct: ["Correct", "b-ok"], incorrect: ["Incorrect", "b-err"], partial: ["Partly correct", "b-warn"], unanswered: ["Not answered", "b-info"], pending_manual: ["Teacher to evaluate", "b-brand"] };
-    shell(topBar(), h("div", { style: { overflow: "auto", padding: "18px 22px" } }, h("div", { style: { maxWidth: "1000px", margin: "0 auto" }, class: "grid" },
+    shell(topBar(), h("div", { class: "result-wrap" }, h("div", { style: { maxWidth: "1000px", margin: "0 auto" }, class: "grid" },
       h("div", { class: "panel" }, h("h1", null, "Examination submitted"),
         h("p", { class: "muted" }, `Submitted ${new Date(res.submitted_at).toLocaleString()} · time taken ${Math.floor((res.time_taken_s || 0) / 60)} min ${(res.time_taken_s || 0) % 60} s · attempt ${res.attempt_id}`),
         h("div", { class: "result-head" }, statBox(`${res.score} / ${res.auto_max}`, "auto-marked score"), statBox(res.pending_max, "marks awaiting teacher evaluation"),
           statBox(res.counts.correct, "correct"), statBox(res.counts.incorrect + (res.counts.partial || 0), "incorrect / partial")),
         h("p", { class: "small muted" }, "Objective questions with an answer key from the source (or confirmed by the teacher) are marked automatically. Questions without a trusted key and written answers are stored for teacher evaluation — no answer is guessed."),
-        h("div", { class: "row" }, h("button", { class: "btn", onclick: () => { sessionStorage.removeItem(key); viewPaper(paperId); } }, "Retake preview"),
+        h("div", { class: "row result-actions" }, h("button", { class: "btn", onclick: () => { sessionStorage.removeItem(key); viewPaper(paperId); } }, "Retake preview"),
           h("a", { class: "btn", href: `#/exam/${paper.exam_id}/edit`, onclick: () => document.querySelector(".exam-shell")?.remove() }, "Back to editor"),
           h("a", { class: "btn primary", href: `#/exam/${paper.exam_id}/summary`, onclick: () => document.querySelector(".exam-shell")?.remove() }, "Processing summary"))),
       res.details ? h("div", { class: "panel" }, h("h3", null, "Question-by-question review"),
-        h("div", { class: "res-row small muted" }, h("b", null, "#"), h("b", null, "Question · your answer · correct answer · source"), h("b", null, "Status"), h("b", null, "Marks")),
+        h("div", { class: "res-row res-head small muted" }, h("b", null, "#"), h("b", null, "Question · your answer · correct answer · source"), h("b", null, "Status"), h("b", null, "Marks")),
         res.details.map((d) => {
           const q = byId[d.id];
           const [lab, cls] = STATUS[d.status] || [d.status, "b-info"];
-          return h("div", { class: "res-row" }, h("b", null, d.seq),
-            h("div", null, richNode(q.text, "div"),
+          return h("div", { class: "res-row" }, h("b", { class: "rr-seq" }, d.seq),
+            h("div", { class: "rr-body" }, richNode(q.text || (q.assertion ? `Assertion (A): ${q.assertion}` : ""), "div"),
               h("div", { class: "small" }, "Your answer: ", h("b", null, fmtResp(q, d.response))),
               d.correct !== undefined && d.correct !== null ? h("div", { class: "small" }, "Correct answer: ", h("b", null, fmtCorrect(q, d.correct))) : null,
               d.model_answer ? h("div", { class: "small" }, "Key / model answer: ", h("b", null, [].concat(d.model_answer).join(" / "))) : null,
               d.reason ? h("div", { class: "small muted" }, d.reason) : null,
-              h("div", { class: "src" }, "From ", d.source.document, d.source.page ? `, page ${d.source.page}` : "", d.source.locator ? ` (${d.source.locator})` : "")),
-            h("span", null, h("span", { class: "badge " + cls }, lab)), h("b", null, `${d.awarded} / ${d.marks}`));
+              h("div", { class: "src" }, "From ", d.source.document, d.source.page ? `, page ${d.source.page}` : "", d.source.locator && d.source.locator !== `page ${d.source.page}` ? ` (${d.source.locator})` : "")),
+            h("span", { class: "rr-status" }, h("span", { class: "badge " + cls }, lab)), h("b", { class: "rr-marks" }, `${d.awarded} / ${d.marks}`));
         })) : h("div", { class: "panel" }, "Results are hidden for this examination."))));
   }
 }
@@ -1041,7 +1183,7 @@ async function viewSummary(id) {
           h("dt", null, "Processing time"), h("dd", null, dur),
           h("dt", null, "Validation status"), h("dd", null, h("span", { class: "badge " + overall[1] }, overall[0])))),
       h("div", { class: "panel" }, h("h3", null, "Extraction results"),
-        h("div", { class: "stat-grid", style: { gridTemplateColumns: "repeat(3, 1fr)" } },
+        h("div", { class: "stat-grid sg-3" },
           statBox(st.total_questions, "questions identified"), statBox(st.sections, "sections / banks"), statBox(pct(st.avg_confidence), "average confidence"),
           statBox(st.answers.extracted, "answer keys extracted"), statBox(st.answers.teacher_confirmed, "confirmed by teacher"), statBox(st.answers.missing, "answers missing"),
           statBox(st.answers.uncertain, "answers uncertain"), statBox(st.with_images, "with images"), statBox(st.with_translations, "bilingual")))),

@@ -8,8 +8,10 @@ from fastapi import Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import generator, pipeline, storage
-from .importers import ocr
+import logging
+
+from . import generator, pipeline, resources, storage
+from .importers import ocr, pdf_importer
 from .richtext import _tex_to_mathml
 from .schema import QUESTION_TYPES, Exam
 from .validation import exam_stats, validate_exam
@@ -28,7 +30,7 @@ async def security_headers(request: Request, call_next):
     resp.headers["Content-Security-Policy"] = CSP
     resp.headers["X-Content-Type-Options"] = "nosniff"
     resp.headers["Referrer-Policy"] = "no-referrer"
-    if request.url.path.startswith("/api/") or request.url.path.endswith((".js", ".html", "/")):
+    if request.url.path.startswith("/api/") or request.url.path.endswith((".js", ".css", ".html", "/")):
         resp.headers["Cache-Control"] = "no-store"
     return resp
 
@@ -48,9 +50,12 @@ def _with_stats(exam: Exam) -> dict:
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "ocr_engine": ocr.engine_name(), "tex_to_mathml": _tex_to_mathml is not None,
+    # engine_available() must not load the OCR models: Render calls this endpoint every few seconds
+    return {"ok": True, "ocr_engine": ocr.engine_available(), "tex_to_mathml": _tex_to_mathml is not None,
             "max_upload_mb": pipeline.MAX_BYTES // 1_000_000, "formats": sorted(set(pipeline.EXTENSIONS)),
-            "question_types": QUESTION_TYPES}
+            "question_types": QUESTION_TYPES, "memory": resources.snapshot(),
+            "limits": {"pdf_pages": pdf_importer.MAX_PAGES, "ocr_pages": pdf_importer.MAX_OCR_PAGES,
+                       "process_seconds": pipeline.MAX_SECONDS, "workers": pipeline.WORKERS}}
 
 
 @app.post("/api/upload")
@@ -60,17 +65,22 @@ async def upload(files: list[UploadFile] = File(...)):
     jobs = []
     for f in files:
         data = await f.read(pipeline.MAX_BYTES + 1)
-        job = pipeline.submit(f.filename or "upload", data)
+        try:
+            job = pipeline.submit(f.filename or "upload", data)
+        except pipeline.QueueFullError as e:
+            if not jobs:
+                raise HTTPException(503, str(e))
+            break
         jobs.append(job.to_dict())
     return {"jobs": jobs}
 
 
 @app.get("/api/jobs/{job_id}")
 def job(job_id: str):
-    j = pipeline.JOBS.get(job_id)
+    j = pipeline.get_job(job_id)
     if not j:
         raise HTTPException(404, "Job not found")
-    return j.to_dict()
+    return j
 
 
 @app.get("/api/exams")
@@ -161,7 +171,8 @@ def asset(exam_id: str, name: str):
 
 @app.exception_handler(Exception)
 async def unhandled(request: Request, exc: Exception):
-    return JSONResponse({"detail": f"Internal error: {type(exc).__name__}"}, status_code=500)
+    logging.getLogger("examforge").exception("unhandled error on %s", request.url.path)
+    return JSONResponse({"detail": "Internal error. The details were logged on the server."}, status_code=500)
 
 
 @app.get("/")
