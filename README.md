@@ -48,6 +48,27 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run_tests.ps1
 
 This prints the pipeline stages, the strategy used, statistics and the first N questions with options, answers, answer evidence and validation issues.
 
+### Deploy on Render
+
+The repository includes a `Dockerfile` and a Render Blueprint (`render.yaml`).
+
+1. In the Render dashboard choose **New → Blueprint** and connect this GitHub repository.
+2. Render builds the Docker image and starts one web service. Health check: `/api/health`.
+
+Plans:
+- **Free** (the blueprint default): 512 MB RAM. The service sleeps after 15 idle minutes, and the first request after that takes about a minute. Free services cannot have a disk, so imported exams, generated papers and attempts are **lost on every restart, sleep or deploy**.
+- **Starter** ($7/month): always on. To keep data, set `plan: starter` and uncomment the `disk` block in `render.yaml`. A 1 GB disk mounted at `/data` adds about $0.25/month.
+
+Memory settings (already set in `render.yaml` and the Dockerfile):
+
+| Variable | Value | Why |
+|---|---|---|
+| `EXAMFORGE_WORKERS` | `1` | Process one document at a time. OCR on a scanned page peaks at about 390 MB, so two at once won't fit in 512 MB. |
+| `EXAMFORGE_OCR_DET_SIDE` | `1280` | Text detection runs on a page scaled down to this size; recognition still reads full-resolution crops. Without the cap, one page peaked at about 670 MB. |
+| `EXAMFORGE_DATA` | `/data` | Storage folder. |
+
+Run exactly one server process, because upload jobs are tracked in memory.
+
 ---
 
 ## The workflow (six screens, one flow)

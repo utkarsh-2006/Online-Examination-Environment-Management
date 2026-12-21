@@ -1,0 +1,20 @@
+# Render Blueprint: in the Render dashboard choose New → Blueprint and pick this repository.
+services:
+  - type: web
+    name: exam-ingestion-studio
+    runtime: docker
+    # Free: 512 MB RAM, sleeps after 15 idle minutes, and saved exams are lost on
+    # every restart, sleep or deploy (free services cannot have a disk).
+    # To keep data: set plan to starter and uncomment the disk below.
+    plan: free
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: EXAMFORGE_WORKERS
+        value: "1"
+      - key: EXAMFORGE_OCR_DET_SIDE
+        value: "1280"
+    # disk:
+    #   name: exam-data
+    #   mountPath: /data
+    #   sizeGB: 1

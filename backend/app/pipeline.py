@@ -6,6 +6,7 @@ stages, so the Processing screen shows what is actually happening.
 from __future__ import annotations
 
 import io
+import os
 import re
 import threading
 import traceback
@@ -99,7 +100,9 @@ class Job:
 
 
 JOBS: dict[str, Job] = {}
-_executor = ThreadPoolExecutor(max_workers=2)
+# Documents processed at the same time. Use 1 on hosts with 512 MB of RAM: OCR on
+# one scanned page peaks at ~390 MB, so two at once would not fit.
+_executor = ThreadPoolExecutor(max_workers=max(1, int(os.environ.get("EXAMFORGE_WORKERS") or "2")))
 _jobs_lock = threading.Lock()
 
 

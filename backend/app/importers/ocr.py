@@ -9,6 +9,7 @@ being silently skipped.
 from __future__ import annotations
 
 import io
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional
@@ -35,14 +36,27 @@ def _tesseract():
         return None
 
 
+# Text detection runs on the page scaled so its longer side is at most this many
+# pixels (RapidOCR's default only sets a minimum, so a 200-dpi A4 page is fed at
+# full size and peaks at ~670 MB; at 1280 the peak is ~390 MB with the same
+# results on the test scan). Recognition still reads the full-resolution crops.
+# Override with EXAMFORGE_OCR_DET_SIDE.
+DET_SIDE = int(os.environ.get("EXAMFORGE_OCR_DET_SIDE") or "1280")
+
+
 @lru_cache(maxsize=1)
 def _rapid():
     try:
         from rapidocr_onnxruntime import RapidOCR  # type: ignore
-
-        return RapidOCR()
     except Exception:
         return None
+    try:
+        return RapidOCR(det_limit_side_len=DET_SIDE, det_limit_type="max", det_model_path=None)
+    except Exception:
+        try:
+            return RapidOCR()
+        except Exception:
+            return None
 
 
 def engine_name() -> Optional[str]:

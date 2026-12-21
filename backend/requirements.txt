@@ -11,7 +11,8 @@ pillow>=10.0
 bleach>=6.1
 latex2mathml>=3.77
 # OCR for scanned PDFs: RapidOCR works from pip alone; Tesseract is used instead if its binary is installed
-rapidocr-onnxruntime>=1.3
+# (pinned: the version tested, and the one whose detector-size settings app/importers/ocr.py uses)
+rapidocr-onnxruntime==1.2.3
 pytesseract>=0.3.10
 # used only to build the generated test fixtures
 reportlab>=4.0
