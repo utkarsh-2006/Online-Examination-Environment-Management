@@ -1,0 +1,352 @@
+[
+  {
+    "file": "ambiguous_no_answer_key.md",
+    "status": "done",
+    "exam_id": "exam_a4eb295694",
+    "time_s": 0.1,
+    "stats": {
+      "total_questions": 7,
+      "by_type": {
+        "mcq_single": 3,
+        "short_answer": 2,
+        "unclassified": 1,
+        "fill_blank": 1
+      },
+      "answers": {
+        "extracted": 0,
+        "teacher_confirmed": 0,
+        "missing": 6,
+        "uncertain": 1
+      },
+      "objective_questions": 4,
+      "objective_with_key": 0,
+      "validation": {
+        "ok": 1,
+        "needs_review": 5,
+        "error": 1
+      },
+      "avg_confidence": 0.823,
+      "low_confidence": 2,
+      "with_images": 0,
+      "with_translations": 0,
+      "passage_linked": 0,
+      "sections": 0,
+      "computed_total_marks": 7.0,
+      "issue_counts": {
+        "answer_missing": 3,
+        "low_confidence": 2,
+        "numbering_gap": 1,
+        "option_sequence": 1,
+        "single_option": 1,
+        "unclassified": 1,
+        "not_a_question": 1,
+        "answer_uncertain": 1
+      }
+    },
+    "strategy": "markdown-it token stream → common question segmenter",
+    "warnings": []
+  },
+  {
+    "file": "biology_model_paper.pdf",
+    "status": "done",
+    "exam_id": "exam_8f46ca763b",
+    "time_s": 1.97,
+    "stats": {
+      "total_questions": 10,
+      "by_type": {
+        "mcq_single": 6,
+        "short_answer": 2,
+        "long_answer": 1,
+        "match_following": 1
+      },
+      "answers": {
+        "extracted": 7,
+        "teacher_confirmed": 0,
+        "missing": 3,
+        "uncertain": 0
+      },
+      "objective_questions": 7,
+      "objective_with_key": 7,
+      "validation": {
+        "ok": 10,
+        "needs_review": 0,
+        "error": 0
+      },
+      "avg_confidence": 0.925,
+      "low_confidence": 0,
+      "with_images": 1,
+      "with_translations": 0,
+      "passage_linked": 0,
+      "sections": 3,
+      "computed_total_marks": 18.0,
+      "issue_counts": {}
+    },
+    "strategy": "PyMuPDF text layer (spans → rows, column-aware ordering, find_tables, image placement) → common segmenter",
+    "warnings": [
+      "4 header/footer/page-number line(s) removed.",
+      "1 table(s) detected in the PDF layout.",
+      "1 image(s) extracted and attached by position."
+    ]
+  },
+  {
+    "file": "chemistry_unit_test.md",
+    "status": "done",
+    "exam_id": "exam_dd651f9777",
+    "time_s": 0.1,
+    "stats": {
+      "total_questions": 14,
+      "by_type": {
+        "mcq_single": 5,
+        "mcq_multi": 1,
+        "fill_blank": 2,
+        "true_false": 2,
+        "match_following": 1,
+        "assertion_reason": 1,
+        "short_answer": 1,
+        "long_answer": 1
+      },
+      "answers": {
+        "extracted": 12,
+        "teacher_confirmed": 0,
+        "missing": 2,
+        "uncertain": 0
+      },
+      "objective_questions": 12,
+      "objective_with_key": 12,
+      "validation": {
+        "ok": 14,
+        "needs_review": 0,
+        "error": 0
+      },
+      "avg_confidence": 0.993,
+      "low_confidence": 0,
+      "with_images": 0,
+      "with_translations": 0,
+      "passage_linked": 0,
+      "sections": 6,
+      "computed_total_marks": 19.0,
+      "issue_counts": {}
+    },
+    "strategy": "markdown-it token stream → common question segmenter",
+    "warnings": [
+      "Answer key has 12 entries but only 11 could be matched to questions."
+    ]
+  },
+  {
+    "file": "conventional_quiz_form.html",
+    "status": "done",
+    "exam_id": "exam_feb3e248a3",
+    "time_s": 0.1,
+    "stats": {
+      "total_questions": 3,
+      "by_type": {
+        "mcq_single": 2,
+        "mcq_multi": 1
+      },
+      "answers": {
+        "extracted": 2,
+        "teacher_confirmed": 0,
+        "missing": 1,
+        "uncertain": 0
+      },
+      "objective_questions": 3,
+      "objective_with_key": 2,
+      "validation": {
+        "ok": 2,
+        "needs_review": 1,
+        "error": 0
+      },
+      "avg_confidence": 0.85,
+      "low_confidence": 0,
+      "with_images": 0,
+      "with_translations": 0,
+      "passage_linked": 0,
+      "sections": 0,
+      "computed_total_marks": 3.0,
+      "issue_counts": {
+        "answer_missing": 1
+      }
+    },
+    "strategy": "HTML form radio/checkbox groups",
+    "warnings": [
+      "1 image(s) found outside question containers; not attached (remote images are never fetched)."
+    ]
+  },
+  {
+    "file": "corrupted.pdf",
+    "status": "failed",
+    "error": "Not a readable PDF (Failed to open stream). The file may be corrupted."
+  },
+  {
+    "file": "js_question_bank_bilingual.html",
+    "status": "done",
+    "exam_id": "exam_3447818cb4",
+    "time_s": 0.11,
+    "stats": {
+      "total_questions": 6,
+      "by_type": {
+        "mcq_single": 5,
+        "match_following": 1
+      },
+      "answers": {
+        "extracted": 6,
+        "teacher_confirmed": 0,
+        "missing": 0,
+        "uncertain": 0
+      },
+      "objective_questions": 6,
+      "objective_with_key": 6,
+      "validation": {
+        "ok": 6,
+        "needs_review": 0,
+        "error": 0
+      },
+      "avg_confidence": 0.97,
+      "low_confidence": 0,
+      "with_images": 0,
+      "with_translations": 5,
+      "passage_linked": 0,
+      "sections": 3,
+      "computed_total_marks": 6.0,
+      "issue_counts": {}
+    },
+    "strategy": "Embedded JavaScript question banks parsed as data literals (3 bank(s)); scripts never executed",
+    "warnings": [
+      "Answer index base: 5 answers use index 0, so answers are 0-based.",
+      "Bank sizes: Q1=3, Q2=2, QF=1"
+    ]
+  },
+  {
+    "file": "large_js_bank_stress.html",
+    "status": "done",
+    "exam_id": "exam_21cc071a59",
+    "time_s": 5.7,
+    "stats": {
+      "total_questions": 1500,
+      "by_type": {
+        "mcq_single": 1400,
+        "match_following": 100
+      },
+      "answers": {
+        "extracted": 1500,
+        "teacher_confirmed": 0,
+        "missing": 0,
+        "uncertain": 0
+      },
+      "objective_questions": 1500,
+      "objective_with_key": 1500,
+      "validation": {
+        "ok": 1500,
+        "needs_review": 0,
+        "error": 0
+      },
+      "avg_confidence": 0.97,
+      "low_confidence": 0,
+      "with_images": 0,
+      "with_translations": 1500,
+      "passage_linked": 0,
+      "sections": 17,
+      "computed_total_marks": 1500.0,
+      "issue_counts": {}
+    },
+    "strategy": "Embedded JavaScript question banks parsed as data literals (17 bank(s)); scripts never executed",
+    "warnings": [
+      "Answer index base: 381 answers use index 0, so answers are 0-based.",
+      "Bank sizes: Q1=90, Q2=90, Q3=90, Q4=90, Q5=90, Q6=90, Q7=90, Q8=90, Q9=90, Q10=90, Q11=90, Q12=90, Q13=90, Q14=90, Q14a=90, Q14b=90, QF=60",
+      "Large bank (1500 questions): the generated exam defaults to a random selection of 50; change this on the configuration screen."
+    ]
+  },
+  {
+    "file": "renamed_image.docx",
+    "status": "failed",
+    "error": "The file contains binary data and is not a supported text document."
+  },
+  {
+    "file": "scanned_physics_test.pdf",
+    "status": "done",
+    "exam_id": "exam_7797ca8079",
+    "time_s": 7.47,
+    "stats": {
+      "total_questions": 4,
+      "by_type": {
+        "mcq_single": 3,
+        "short_answer": 1
+      },
+      "answers": {
+        "extracted": 3,
+        "teacher_confirmed": 0,
+        "missing": 1,
+        "uncertain": 0
+      },
+      "objective_questions": 3,
+      "objective_with_key": 3,
+      "validation": {
+        "ok": 2,
+        "needs_review": 2,
+        "error": 0
+      },
+      "avg_confidence": 0.855,
+      "low_confidence": 0,
+      "with_images": 0,
+      "with_translations": 0,
+      "passage_linked": 0,
+      "sections": 0,
+      "computed_total_marks": 4.0,
+      "issue_counts": {
+        "ocr_low_confidence": 2
+      }
+    },
+    "strategy": "PyMuPDF text layer (spans → rows, column-aware ordering, find_tables, image placement) + OCR via rapidocr (onnxruntime) on page(s) 1 → common segmenter",
+    "warnings": [
+      "1 scanned page(s) were read with OCR (rapidocr (onnxruntime)); OCR text needs teacher verification."
+    ]
+  },
+  {
+    "file": "science_half_yearly.docx",
+    "status": "done",
+    "exam_id": "exam_a765cee608",
+    "time_s": 0.11,
+    "stats": {
+      "total_questions": 10,
+      "by_type": {
+        "mcq_single": 6,
+        "short_answer": 2,
+        "match_following": 1,
+        "image_based": 1
+      },
+      "answers": {
+        "extracted": 6,
+        "teacher_confirmed": 0,
+        "missing": 3,
+        "uncertain": 1
+      },
+      "objective_questions": 7,
+      "objective_with_key": 5,
+      "validation": {
+        "ok": 8,
+        "needs_review": 2,
+        "error": 0
+      },
+      "avg_confidence": 0.965,
+      "low_confidence": 0,
+      "with_images": 2,
+      "with_translations": 0,
+      "passage_linked": 0,
+      "sections": 4,
+      "computed_total_marks": 12.0,
+      "issue_counts": {
+        "answer_uncertain": 1,
+        "answer_missing": 1
+      }
+    },
+    "strategy": "python-docx body walk (paragraphs + tables in order, Word numbering resolved) → common segmenter",
+    "warnings": [
+      "Question table detected at table 3: rows mapped by column headers ['Q.No', 'Question', 'A', 'B', 'C', 'D', 'Answer']."
+    ]
+  },
+  {
+    "file": "unsupported.txt",
+    "status": "failed",
+    "error": "Unsupported file type '.txt'. Supported: .html, .htm, .pdf, .docx, .md"
+  }
+]
