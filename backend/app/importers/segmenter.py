@@ -28,7 +28,9 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ..richtext import escape, norm_space, sanitize, to_plain
-from ..schema import Answer, Asset, ImportResult, MatchSpec, Option, Passage, Question, Section, SourceRef, TeacherMaterial
+from ..schema import (Answer, Asset, AssetAssociation, ImportResult, MatchSpec, Option, Passage, Question, QuestionPart, Section,
+                      SourceRef, TeacherMaterial)
+from . import figures
 from .blocks import Block
 
 # ----------------------------------------------------------------- patterns --
@@ -143,6 +145,14 @@ SECTION_TYPE_HINTS = [
 
 LETTERS = "ABCDEFGH"
 
+# "(OR)" / "OR" / "— OR —" on its own line: internal choice between alternatives of one question
+OR_LINE = re.compile(r"^\s*[(\[\-–—]*\s*or\s*[)\]\-–—]*\s*$", re.I)
+# a lettered question part: "(a) A rod subjected to …" / "b) Derive …" (lower case: "(A)" is an option label)
+PART_START = re.compile(r"^\s*(?:\(\s*([a-h])\s*\)|([a-h])\))\s*(\S.*)$", re.S)
+# marks and outcome columns printed at the end of a part's first line: "… over   <b>(14)</b>   <b>1</b>   <b>3</b>"
+_FMT = r"</?(?:b|strong|i|em|u|span)>"
+PART_MARKS_TAIL = re.compile(rf"(?:\s|{_FMT})*\(\s*(\d{{1,3}}(?:\.\d+)?)\s*\)(?:\s|{_FMT}|\d{{1,2}}(?![\d.]))*$")
+
 
 def _label_index(label: str) -> int:
     return LETTERS.index(label.upper()) if label and label.upper() in LETTERS else -1
@@ -164,6 +174,16 @@ class _QBuild:
     expected_tokens: list[str] = field(default_factory=list)  # "Expected answer:" lines (model answers)
     expected_source: str = ""
     response_areas: int = 0  # answer-space lines removed from the question
+    parts: list["_PartBuild"] = field(default_factory=list)
+    pages: set = field(default_factory=set)  # pages on which the question (before any part) has text
+    or_pending: bool = False  # an "(OR)" was read; the next block opens the alternative
+
+
+@dataclass
+class _PartBuild:
+    part: QuestionPart
+    text_parts: list[str] = field(default_factory=list)
+    pages: set = field(default_factory=set)
 
 
 class Segmenter:
@@ -182,6 +202,7 @@ class Segmenter:
         self.key_section: Optional[str] = None
         self.last_number: Optional[int] = None
         self.pending_assets: list[Asset] = []
+        self.placements: list[figures.Placement] = []  # where each image met the reading order
         self.preamble_lines: list[str] = []  # instructions
         self.instruction_numbers: list[int] = []
         self.instr_to_section = False
@@ -224,6 +245,14 @@ class Segmenter:
             return
         was_title = self.title_block
         self.title_block = False
+
+        # ---- "(OR)": an internal choice inside a question, never a section heading -------
+        if OR_LINE.match(plain) and self.mode != "answer_key":
+            self._mark(b, "alternative_separator")
+            if self.cur is not None:
+                self.cur.or_pending = True
+                self.cur.q.part_mode = "alternatives"
+            return
 
         # ---- teacher-only material / answer-key section -------------
         if self._is_teacher_heading(b, plain):
@@ -684,9 +713,18 @@ class Segmenter:
         self.cur = qb
         self._mark(b, "question")
         self._track_ocr(b)
-        if self.pending_assets:
-            q.assets.extend(self.pending_assets)
-            self.pending_assets = []
+        if b.page is not None:
+            qb.pages.add(b.page)
+        # images met before this question started are *candidates* for it, never attached by order alone
+        for a in self.pending_assets:
+            self.placements.append(figures.Placement(a, "before_question", q, None,
+                                                     same_page_text=a.page is None or a.page == b.page))
+        self.pending_assets = []
+        # "12. (a) A rod subjected to …": the question is made of lettered parts
+        pm = PART_START.match(to_plain(rich))
+        if pm and (pm.group(1) or pm.group(2)) == "a" and not _split_inline_options(rich)[1]:
+            self._start_part(qb, "a", _strip_part_label(rich, "a"), b)
+            return
         head = QHEAD_META.match(to_plain(rich))
         if head and (b.kind == "heading" or b.emphasis or len(to_plain(rich)) < 60) and (head.group(1) or not to_plain(rich).strip()):
             # "Question 6 — 2 marks — Multiple select": a header line, the question text follows
@@ -725,11 +763,86 @@ class Segmenter:
             return
         self.cur.text_parts.append(rich)
 
+    # ------------------------------------------------ question parts --
+    def _start_part(self, qb: _QBuild, label: str, rich: str, b: Block, inferred: bool = False) -> None:
+        """Open part `label` of the current question; its first line may end with "(14) 2 3" (marks, outcome columns)."""
+        part = QuestionPart(label=label, source=SourceRef(document=self.document, format=self.fmt, page=b.page,
+                                                          locator=self._loc(b), excerpt=b.plain[:200]))
+        m = PART_MARKS_TAIL.search(rich)
+        if m and to_plain(rich[: m.start()]).strip():
+            part.marks = float(m.group(1))
+            rich = rich[: m.start()].rstrip()
+        pb = _PartBuild(part=part)
+        if rich and to_plain(rich).strip():
+            pb.text_parts.append(rich)
+        if b.page is not None:
+            pb.pages.add(b.page)
+        qb.parts.append(pb)
+        qb.q.parts.append(part)
+        qb.or_pending = False
+        qb.opt_open = qb.in_reason = qb.in_assertion = False
+        if inferred:
+            qb.q.metadata["part_labels_inferred"] = True
+        self._mark(b, "question_part")
+
+    def _convert_to_parts(self, qb: _QBuild) -> None:
+        """An "(OR)" inside a question that had no lettered parts: what was read so far is the first alternative."""
+        pb = _PartBuild(part=QuestionPart(label="a", source=qb.q.source.model_copy()), text_parts=qb.text_parts, pages=set(qb.pages))
+        qb.text_parts = []
+        qb.parts.append(pb)
+        qb.q.parts.append(pb.part)
+        qb.q.metadata["part_labels_inferred"] = True
+        for p in self.placements:  # images already placed in the question now belong to that first alternative
+            if p.question is qb.q and p.part is None:
+                p.part = pb.part
+
+    def _next_part_label(self, qb: _QBuild) -> str:
+        if not qb.parts:
+            return "a"
+        last = qb.parts[-1].part.label.lower()
+        i = "abcdefgh".find(last)
+        return "abcdefgh"[i + 1] if 0 <= i < 7 else ""
+
+    def _open_alternative(self, qb: _QBuild, label: Optional[str], rich: str, b: Block) -> None:
+        if not qb.parts:
+            self._convert_to_parts(qb)
+        nxt = self._next_part_label(qb)
+        self._start_part(qb, label or nxt, rich, b, inferred=label is None)
+
+    def _consume_part_text(self, qb: _QBuild, b: Block, plain: str) -> None:
+        pm = PART_START.match(plain)
+        label = (pm.group(1) or pm.group(2)) if pm else None
+        if pm and label == self._next_part_label(qb):
+            body = _strip_part_label(b.text, label)
+            if qb.or_pending:
+                self._open_alternative(qb, label, body, b)
+            else:
+                self._start_part(qb, label, body, b)
+            return
+        if qb.or_pending:
+            # the alternative after "(OR)" is not lettered: it starts here
+            self._open_alternative(qb, None, b.text, b)
+            return
+        self._mark(b, "question_text")
+        qb.parts[-1].text_parts.append(b.text)
+
     def _consume_in_question(self, b: Block, plain: str) -> None:
         qb = self.cur
         assert qb is not None
         self._track_ocr(b)
+        self._consume_in_question_body(qb, b, plain)
+        # remember on which pages the current question / part has text (used to judge image positions)
+        if b.page is not None and self.cur is qb:
+            (qb.parts[-1].pages if qb.parts else qb.pages).add(b.page)
 
+    def _consume_in_question_body(self, qb: _QBuild, b: Block, plain: str) -> None:
+        if (qb.parts or qb.or_pending) and b.kind in ("table", "code"):
+            content = _table_html(b) if b.kind == "table" else f"<pre><code>{b.text}</code></pre>"
+            if qb.or_pending:
+                self._open_alternative(qb, None, content, b)
+            else:
+                qb.parts[-1].text_parts.append(content)
+            return
         if b.kind == "table":
             self._question_table(b)
             return
@@ -762,6 +875,9 @@ class Segmenter:
             qb.q.explanation = (qb.q.explanation + " " + escape(m.group(1))).strip()
             qb.opt_open = qb.in_reason = qb.in_assertion = False
             self._mark(b, "explanation")
+            return
+        if qb.parts or qb.or_pending:
+            self._consume_part_text(qb, b, plain)
             return
         m = ASSERTION_LINE.match(plain)
         if m:
@@ -1042,14 +1158,21 @@ class Segmenter:
 
     # =================================================== assets & close ==
     def _attach_asset(self, b: Block) -> None:
-        if b.asset is None:
+        """Record where the image met the reading order; `figures.associate` decides where it belongs."""
+        a = b.asset
+        if a is None:
             return
         if self.cur is not None:
-            self.cur.q.assets.append(b.asset)
+            qb = self.cur
+            part = qb.parts[-1].part if qb.parts else None
+            pages = qb.parts[-1].pages if qb.parts else qb.pages
+            kind = "between_parts" if qb.or_pending else "inside"
+            self.placements.append(figures.Placement(a, kind, qb.q, part, same_page_text=a.page is None or a.page in pages))
         elif self.passage_open and self.passage is not None:
-            self.passage.assets.append(b.asset)
+            a.association = AssetAssociation(confidence="medium", method="layout", evidence="inside the passage text", target="passage")
+            self.passage.assets.append(a)
         else:
-            self.pending_assets.append(b.asset)
+            self.pending_assets.append(a)
 
     def _close_question(self) -> None:
         if self.cur is None:
@@ -1081,6 +1204,13 @@ class Segmenter:
                 break
         if qb.response_areas:
             qb.q.metadata["response_lines"] = qb.response_areas
+        if qb.parts:
+            self._close_parts(qb)
+        elif qb.or_pending or qb.q.part_mode == "alternatives":
+            # "(OR)" followed by the next numbered question: the paper offers two numbered alternatives
+            qb.q.part_mode = "all"
+            qb.issues.append(("or_between_questions", "info", "An “OR” separates this question from the next one; "
+                                                              "the paper may offer them as alternatives."))
         qb.q.text = sanitize(text)
         qb.q.assertion = sanitize(qb.q.assertion.strip())
         qb.q.reason = sanitize(qb.q.reason.strip())
@@ -1090,12 +1220,39 @@ class Segmenter:
             qb.q.metadata["ocr_confidence"] = round(min(qb.ocr_conf), 3)
         self.built.append(qb)
 
+    def _close_parts(self, qb: _QBuild) -> None:
+        q = qb.q
+        for pb in qb.parts:
+            t = " ".join(x for x in pb.text_parts if x).strip()
+            t = re.sub(r"(<br>\s*){3,}", "<br><br>", t)
+            if self.fmt == "pdf":
+                t = re.sub(r"(?<=[A-Za-z])-((?:\s*</?\w+>)*)\s+(?=(?:<\w+>)*[a-z])", r"-\1", t)
+            pb.part.text = sanitize(t)
+            if not to_plain(pb.part.text).strip():
+                qb.issues.append(("empty_part", "warning", f"Part ({pb.part.label}) has no text."))
+        if qb.or_pending:
+            qb.issues.append(("or_without_alternative", "warning", "An “OR” ends this question but no alternative follows it."))
+        marks = [pb.part.marks for pb in qb.parts]
+        if all(m is not None for m in marks):
+            total = max(marks) if q.part_mode == "alternatives" else sum(marks)  # type: ignore[arg-type,type-var]
+            if q.part_mode == "alternatives" and len(set(marks)) > 1:
+                qb.issues.append(("alternative_marks", "warning", f"The alternatives carry different marks ({', '.join(f'{m:g}' for m in marks)})."))
+            if "marks_source" not in q.metadata or q.metadata.get("marks_source") == "section":
+                if self.section and self.section.marks_per_question and abs(self.section.marks_per_question - total) > 1e-9:
+                    qb.issues.append(("marks_section_mismatch", "info", f"The parts carry {total:g} marks; the section heading says "
+                                                                         f"{self.section.marks_per_question:g} per question."))
+                q.marks = float(total)
+                q.metadata["marks_source"] = "part marks"
+
     # ======================================================== finalise ==
     def _finalise(self) -> None:
         r = self.res
-        if self.pending_assets:
-            r.warnings.append(f"{len(self.pending_assets)} image(s) appeared before any question and were not attached.")
-            r.unrecognised.extend(f"image {a.id} (page {a.page})" for a in self.pending_assets)
+        # decide which question/part every extracted image belongs to (captions, references, layout)
+        unassigned, issues, notes = figures.associate([qb.q for qb in self.built], self.placements, self.pending_assets, self.document)
+        for qb in self.built:
+            qb.issues.extend(issues.get(qb.q.id, []))
+        r.unassigned_assets = unassigned
+        r.warnings.extend(notes)
         r.instructions = "\n".join(self.preamble_lines).strip()
 
         numbers_seen: dict[str, int] = {}
@@ -1170,7 +1327,8 @@ class Segmenter:
 
     def _classify(self, qb: _QBuild, hint: Optional[str]) -> None:
         q = qb.q
-        plain = to_plain(q.text)
+        plain = " ".join([to_plain(q.text)] + [to_plain(p.text) for p in q.parts]).strip()
+        has_assets = bool(q.assets or any(p.assets for p in q.parts))
         opts_plain = [to_plain(o.text).strip().lower().rstrip(".") for o in q.options]
         tc = 0.95
         declared = str(q.metadata.get("declared_type", "")).lower()
@@ -1206,6 +1364,10 @@ class Segmenter:
             if labels and labels != list(range(len(labels))) and not q.metadata.get("option_labels_inferred"):
                 qb.issues.append(("option_sequence", "warning", f"Option labels are not in sequence: {', '.join(o.label for o in q.options)}."))
                 tc = min(tc, 0.7)
+        elif q.parts:
+            # lettered parts / alternatives are answered in writing and marked by the teacher
+            t = "long_answer"
+            tc = 0.9
         elif TF_HINTS.search(plain) or hint == "true_false" or d_tf:
             t = "true_false"
         elif BLANK.search(plain) or hint == "fill_blank" or d_fill:
@@ -1218,7 +1380,7 @@ class Segmenter:
             tc = 0.9 if (d_num or hint == "numerical") else 0.8
         elif q.passage_id and hint in (None, "case_based"):
             t = "case_based"
-        elif q.assets and len(plain) < 200:
+        elif has_assets and len(plain) < 200 and not q.parts:
             t = "image_based"
             tc = 0.8
         elif hint in ("short_answer", "long_answer") and len(plain) >= 8:
@@ -1412,6 +1574,15 @@ def _is_match_header(row: list[str]) -> bool:
 
 def _strip_label(rich: str) -> str:
     return re.sub(r"^\s*\(?[A-Za-z0-9]{1,3}\)?[.)]\s+", "", rich).strip()
+
+
+def _strip_part_label(rich: str, label: str) -> str:
+    """Remove a leading "(b)" / "b)" part label from rich text, keeping (and then tidying) formatting tags."""
+    m = re.match(rf"^((?:\s|<[a-z][^>]*>)*)\s*(?:\(\s*{re.escape(label)}\s*\)|{re.escape(label)}\))", rich, re.I)
+    if not m:
+        return rich
+    out = (m.group(1) + rich[m.end():]).strip()
+    return re.sub(r"<(b|strong|i|em|u|span)>\s*</\1>", "", out).strip()
 
 
 def _strip_prefix_rich(rich: str, n_plain_chars: int) -> str:

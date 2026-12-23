@@ -76,6 +76,28 @@ class MatchSpec(BaseModel):
     right_translations: dict[str, list[str]] = Field(default_factory=dict)
 
 
+# How sure the importer is that an image belongs where it was put:
+#   high    - an explicit figure caption matches a figure reference in the question text,
+#             or the question refers to a figure and this is the only image inside it
+#   medium  - the image sits inside the question's text on the same page (layout only)
+#   low     - ambiguous; the image is kept in the exam's unassigned queue for the teacher
+#   teacher - placed (or confirmed) by the teacher in the editor
+AssociationConfidence = Literal["high", "medium", "low", "teacher"]
+
+
+class AssetAssociation(BaseModel):
+    question_id: Optional[str] = None  # where the image is attached (None while unassigned)
+    part_id: Optional[str] = None
+    target: str = ""  # readable target, e.g. "Q13(a)"
+    confidence: AssociationConfidence = "medium"
+    method: str = ""  # caption_reference | reference_layout | caption_layout | layout | teacher | teacher_excluded
+    evidence: str = ""  # human-readable reason, shown in the editor
+    # for unassigned images: the most likely target, offered to the teacher but never applied automatically
+    suggested_question_id: Optional[str] = None
+    suggested_part_id: Optional[str] = None
+    suggested_target: str = ""
+
+
 class Asset(BaseModel):
     id: str = Field(default_factory=lambda: new_id("img"))
     kind: Literal["image", "external_image"] = "image"
@@ -84,6 +106,12 @@ class Asset(BaseModel):
     page: Optional[int] = None
     width: Optional[int] = None
     height: Optional[int] = None
+    source_document: str = ""
+    bbox: Optional[list[float]] = None  # position on the source page (PDF points: x0, y0, x1, y1)
+    page_size: Optional[list[float]] = None  # source page width, height (PDF points)
+    page_url: str = ""  # rendered preview of the source page, for checking the association
+    figure: str = ""  # normalised figure label from the caption, e.g. "13a", "16"
+    association: Optional[AssetAssociation] = None
 
 
 class SourceRef(BaseModel):
@@ -92,6 +120,17 @@ class SourceRef(BaseModel):
     page: Optional[int] = None
     locator: str = ""  # e.g. "bank Q3 #12", "paragraph 41", "line 88"
     excerpt: str = ""  # short raw excerpt from the source, for traceability
+
+
+class QuestionPart(BaseModel):
+    """A lettered part of a question: "12 (a) … (OR) (b) …" or "5 (a) define … (b) explain …"."""
+
+    id: str = Field(default_factory=lambda: new_id("part"))
+    label: str = ""  # as printed, e.g. "a"
+    text: str = ""  # sanitized rich text
+    marks: Optional[float] = None
+    assets: list[Asset] = Field(default_factory=list)
+    source: SourceRef = Field(default_factory=SourceRef)
 
 
 class ValidationIssue(BaseModel):
@@ -121,6 +160,9 @@ class Question(BaseModel):
     negative_marks: Optional[float] = None
     section_id: Optional[str] = None
     assets: list[Asset] = Field(default_factory=list)
+    # lettered parts; "alternatives" = the student answers one of them (printed with "(OR)" between them)
+    parts: list[QuestionPart] = Field(default_factory=list)
+    part_mode: Literal["all", "alternatives"] = "all"
     explanation: str = ""
     source: SourceRef = Field(default_factory=SourceRef)
     confidence: float = 1.0
@@ -221,6 +263,8 @@ class Exam(BaseModel):
     sections: list[Section] = Field(default_factory=list)
     passages: list[Passage] = Field(default_factory=list)
     questions: list[Question] = Field(default_factory=list)
+    # extracted images that could not be associated with a question confidently; the teacher decides
+    unassigned_assets: list[Asset] = Field(default_factory=list)
     # teacher-only material from the source (answer-key tables, marking notes); never sent to students
     teacher_material: list[TeacherMaterial] = Field(default_factory=list)
     settings: ExamSettings = Field(default_factory=ExamSettings)
@@ -245,6 +289,7 @@ class ImportResult(BaseModel):
     sections: list[Section] = Field(default_factory=list)
     passages: list[Passage] = Field(default_factory=list)
     questions: list[Question] = Field(default_factory=list)
+    unassigned_assets: list[Asset] = Field(default_factory=list)
     teacher_material: list[TeacherMaterial] = Field(default_factory=list)
     content_counts: dict[str, int] = Field(default_factory=dict)
     content_map: list[dict[str, Any]] = Field(default_factory=list)

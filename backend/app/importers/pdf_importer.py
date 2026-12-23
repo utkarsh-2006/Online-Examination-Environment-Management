@@ -36,10 +36,13 @@ import pymupdf as fitz  # PyMuPDF
 from ..richtext import escape, sanitize, to_plain
 from ..schema import ImportResult
 from .. import resources
-from . import ocr
+from . import figures, ocr
 from .assets import AssetStore
 from .blocks import Block
 from .segmenter import ANSWER_KEY_HEADING, SECTION_HEADING, SECTION_TYPE_HINTS, segment
+
+DECORATION = re.compile(r"^[\s*~=#]{5,}$")  # "**********" end-of-paper rules
+PREVIEW_ZOOM = 1.4  # source-page previews for checking image associations (~100 dpi)
 
 PAGE_NO = re.compile(r"^\s*(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?\s*$|^\s*[-–]\s*\d{1,4}\s*[-–]\s*$", re.I)
 
@@ -225,6 +228,34 @@ def _merge_rows(items: list[Item]) -> list[Item]:
     return merged
 
 
+def _take_captions(items: list[Item]) -> list[Item]:
+    """Find the caption line printed just below (or above) each image, e.g. "Figure 13a.".
+
+    The caption is stored on the image (so it can be matched with "shown in figure 13a" in the question
+    text) and removed from the text stream. Captions drawn *inside* the picture are not read."""
+    imgs = [i for i in items if i.kind == "image" and i.block is not None and i.block.asset is not None]
+    lines = [i for i in items if i.kind == "line" and len(i.plain.strip()) <= 120 and figures.CAPTION.match(i.plain.strip())]
+    used: set[int] = set()
+    for im in sorted(imgs, key=lambda i: i.y0):
+        best = None
+        for ln in lines:
+            if id(ln) in used:
+                continue
+            if ln.x1 < im.x0 - 40 or ln.x0 > im.x1 + 40:  # must overlap the picture's columns (centred or left-aligned)
+                continue
+            below, above = ln.y0 - im.y1, im.y0 - ln.y1
+            d = below if -4 <= below <= 36 else (above + 8 if -4 <= above <= 24 else None)  # prefer a caption below
+            if d is not None and (best is None or d < best[0]):
+                best = (d, ln)
+        if best:
+            ln = best[1]
+            used.add(id(ln))
+            a = im.block.asset
+            a.caption = ln.plain.strip()[:200]
+            a.figure = figures.caption_key(a.caption)
+    return [i for i in items if id(i) not in used]
+
+
 def _layout(items: list[Item], width: float) -> list[Item]:
     """Order a page's items for reading: detect two-column layouts, then merge rows per column."""
     key = lambda i: (i.y0, i.x0)  # noqa: E731
@@ -370,7 +401,21 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
                 except Exception:
                     a = None
                 if a:
+                    a.bbox = [round(v, 1) for v in (x0, y0, x1, y1)]
+                    a.page_size = [round(W, 1), round(H, 1)]
+                    a.source_document = filename
                     items.append(Item(x0, y0, x1, y1, kind="image", block=Block(kind="image", asset=a, page=pno + 1, locator=f"page {pno + 1}")))
+            page_imgs = [i.block.asset for i in items if i.kind == "image"]
+            if page_imgs:
+                items = _take_captions(items)
+                try:  # a small preview of the page lets the teacher check where each image came from
+                    pix = page.get_pixmap(matrix=fitz.Matrix(PREVIEW_ZOOM, PREVIEW_ZOOM), colorspace=fitz.csGRAY)
+                    url = assets.save_page_png(pno + 1, pix.tobytes("png"))
+                    pix = None
+                    for a in page_imgs:
+                        a.page_url = url
+                except Exception as e:  # previews are a convenience; never fail the import for one
+                    warnings.append(f"Page preview skipped on page {pno + 1}: {e}")
         pages.append((pno + 1, W, H, items))
 
     # ---- header / footer removal (repeated text in top/bottom margins)
@@ -394,7 +439,7 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
                 continue
             p = it.plain.strip()
             in_margin = it.y1 < H * 0.07 or it.y0 > H * 0.93
-            if PAGE_NO.match(p) or (in_margin and re.sub(r"\d+", "#", p.lower()) in repeated):
+            if PAGE_NO.match(p) or DECORATION.match(p) or (in_margin and re.sub(r"\d+", "#", p.lower()) in repeated):
                 removed += 1
                 continue
             is_heading = False
@@ -435,7 +480,5 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
         warnings.append(f"{removed} header/footer/page-number line(s) removed.")
     if tables_found:
         warnings.append(f"{tables_found} table(s) detected in the PDF layout.")
-    if assets.count:
-        warnings.append(f"{assets.count} image(s) extracted and attached by position.")
     res.warnings = warnings + res.warnings
     return res
