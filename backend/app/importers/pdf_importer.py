@@ -42,6 +42,8 @@ from .blocks import Block
 from .segmenter import ANSWER_KEY_HEADING, SECTION_HEADING, SECTION_TYPE_HINTS, segment
 
 DECORATION = re.compile(r"^[\s*~=#]{5,}$")  # "**********" end-of-paper rules
+# a running header that carries a value: "Q. Code:828841", "Paper code: 4521" (kept once, as paper metadata)
+KEYED_HEADER = re.compile(r"^\s*[A-Za-z][A-Za-z. ]{1,24}?code\s*[:：]\s*[A-Za-z0-9/\-]{2,20}\s*$", re.I)
 PREVIEW_ZOOM = 1.4  # source-page previews for checking image associations (~100 dpi)
 
 PAGE_NO = re.compile(r"^\s*(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?\s*$|^\s*[-–]\s*\d{1,4}\s*[-–]\s*$", re.I)
@@ -256,6 +258,20 @@ def _take_captions(items: list[Item]) -> list[Item]:
     return [i for i in items if id(i) not in used]
 
 
+FIGURE_RESIDUE_GAP = 14.0  # points around an image within which a stray character belongs to the drawing
+
+
+def _drop_figure_residue(items: list[Item]) -> tuple[list[Item], int]:
+    """Text lines of one or two characters on or right beside an image ("s" left over from a drawing's
+    label) are part of the figure, not question text. Anything longer is kept."""
+    imgs = [i for i in items if i.kind == "image"]
+    g = FIGURE_RESIDUE_GAP
+    drop = {id(ln) for ln in items
+            if ln.kind == "line" and 0 < len(ln.plain.strip()) <= 2
+            and any(ln.x0 >= im.x0 - g and ln.x1 <= im.x1 + g and ln.y0 >= im.y0 - g and ln.y1 <= im.y1 + g for im in imgs)}
+    return [i for i in items if id(i) not in drop], len(drop)
+
+
 def _layout(items: list[Item], width: float) -> list[Item]:
     """Order a page's items for reading: detect two-column layouts, then merge rows per column."""
     key = lambda i: (i.y0, i.x0)  # noqa: E731
@@ -317,6 +333,7 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
     ocr_failed: list[int] = []
     ocr_skipped: list[int] = []
     tables_found = 0
+    residue = 0  # stray characters beside images dropped as part of the figure
     engine = None
 
     for pno in range(doc.page_count):
@@ -408,6 +425,8 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
             page_imgs = [i.block.asset for i in items if i.kind == "image"]
             if page_imgs:
                 items = _take_captions(items)
+                items, n_residue = _drop_figure_residue(items)
+                residue += n_residue
                 try:  # a small preview of the page lets the teacher check where each image came from
                     pix = page.get_pixmap(matrix=fitz.Matrix(PREVIEW_ZOOM, PREVIEW_ZOOM), colorspace=fitz.csGRAY)
                     url = assets.save_page_png(pno + 1, pix.tobytes("png"))
@@ -432,6 +451,7 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
 
     blocks: list[Block] = []
     removed = 0
+    kept_once: set[str] = set()
     for pno, W, H, items in pages:
         for it in _layout(items, W):
             if it.kind != "line":
@@ -439,9 +459,16 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
                 continue
             p = it.plain.strip()
             in_margin = it.y1 < H * 0.07 or it.y0 > H * 0.93
-            if PAGE_NO.match(p) or DECORATION.match(p) or (in_margin and re.sub(r"\d+", "#", p.lower()) in repeated):
+            if PAGE_NO.match(p) or DECORATION.match(p):
                 removed += 1
                 continue
+            norm = re.sub(r"\d+", "#", p.lower())
+            if in_margin and norm in repeated:
+                # a running "Q. Code: 828841" is paper metadata: read it once, drop the repeats
+                if not (KEYED_HEADER.match(p) and norm not in kept_once):
+                    removed += 1
+                    continue
+                kept_once.add(norm)
             is_heading = False
             if it.size >= body * 1.18 and len(p) < 120:
                 is_heading = True
@@ -478,6 +505,8 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
     res.ocr_pages = len(ocr_pages)
     if removed:
         warnings.append(f"{removed} header/footer/page-number line(s) removed.")
+    if residue:
+        warnings.append(f"{residue} stray character(s) printed beside an image were treated as part of the figure, not question text.")
     if tables_found:
         warnings.append(f"{tables_found} table(s) detected in the PDF layout.")
     res.warnings = warnings + res.warnings

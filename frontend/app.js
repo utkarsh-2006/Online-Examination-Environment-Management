@@ -819,21 +819,31 @@ function editBox(q, redraw) {
     change(); redraw();
   } }, Object.entries(TYPE_LABELS).map(([k, v]) => h("option", { value: k, selected: q.type === k }, v)));
 
-  const marks = h("input", { type: "number", min: 0, step: 0.5, value: q.marks, onchange: (e) => { q.marks = parseFloat(e.target.value) || 0; change(); redraw(); } });
+  // a question made of parts carries its parts' marks: one alternative's marks for "(a) OR (b)", the sum otherwise
+  const partsTotal = () => {
+    if (!q.parts?.length || q.parts.some((p) => p.marks === null || p.marks === undefined)) return null;
+    const m = q.parts.map((p) => Number(p.marks));
+    return q.part_mode === "alternatives" ? Math.max(...m) : m.reduce((a, b) => a + b, 0);
+  };
+  const syncMarks = () => { const t = partsTotal(); if (t !== null) q.marks = t; };
+  const derived = partsTotal() !== null;
+  const marks = h("input", { type: "number", min: 0, step: 0.5, value: q.marks, disabled: derived,
+    title: derived ? (q.part_mode === "alternatives" ? "Set by the part marks: the student answers one alternative, so it counts once" : "Set by the part marks (sum of the parts)") : "",
+    onchange: (e) => { q.marks = parseFloat(e.target.value) || 0; change(); redraw(); } });
   const secSel = h("select", { onchange: (e) => { q.section_id = e.target.value || null; change(); } }, h("option", { value: "" }, "(no section)"),
     exam.sections.map((s) => h("option", { value: s.id, selected: q.section_id === s.id }, s.title.slice(0, 60))));
 
   box.append(h("div", { class: "grid cols-3" }, h("label", { class: "field" }, "Question type", typeSel), h("label", { class: "field" }, "Marks", marks), h("label", { class: "field" }, "Section", secSel)));
   box.append(h("label", { class: "field" }, q.parts?.length ? "Common question text (before the parts, may be empty)" : "Question text", richArea(q.text, (v) => { q.text = v; change(); })));
   if (q.parts?.length) {
-    box.append(h("label", { class: "field" }, "Parts", h("select", { onchange: (e) => { q.part_mode = e.target.value; change(); redraw(); } },
+    box.append(h("label", { class: "field" }, "Parts", h("select", { onchange: (e) => { q.part_mode = e.target.value; syncMarks(); change(); redraw(); } },
       h("option", { value: "alternatives", selected: q.part_mode === "alternatives" }, "Alternatives — the student answers one (printed with OR)"),
       h("option", { value: "all", selected: q.part_mode !== "alternatives" }, "Sub-parts — the student answers all of them"))));
     for (const p of q.parts) {
       box.append(h("div", { class: "part-edit" },
         h("div", { class: "grid cols-3" },
           h("label", { class: "field" }, "Part label", h("input", { type: "text", maxlength: 4, value: p.label, oninput: (e) => { p.label = e.target.value.trim(); change(); } })),
-          h("label", { class: "field" }, "Part marks", h("input", { type: "number", min: 0, step: 0.5, value: p.marks ?? "", onchange: (e) => { p.marks = e.target.value === "" ? null : parseFloat(e.target.value); change(); redraw(); } }))),
+          h("label", { class: "field" }, "Part marks", h("input", { type: "number", min: 0, step: 0.5, value: p.marks ?? "", onchange: (e) => { p.marks = e.target.value === "" ? null : parseFloat(e.target.value); syncMarks(); change(); redraw(); } }))),
         h("label", { class: "field" }, `Part (${p.label || "?"}) text`, richArea(p.text, (v) => { p.text = v; change(); }, 2))));
     }
   }

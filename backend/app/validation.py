@@ -6,6 +6,7 @@ always reflects the current state of the content.
 from __future__ import annotations
 
 from collections import Counter
+from typing import Optional
 
 from .importers.figures import references
 from .richtext import to_plain
@@ -123,9 +124,37 @@ def sync_associations(exam: Exam) -> None:
             a.association.suggested_target = ""
 
 
+def part_marks_total(q) -> Optional[float]:
+    """The marks a question with parts contributes to the paper: one alternative's marks when the student answers
+    either (a) or (b) (the largest, if they differ), the sum when every part is answered. None when a part has no marks."""
+    if not q.parts or any(p.marks is None for p in q.parts):
+        return None
+    marks = [float(p.marks) for p in q.parts]
+    return max(marks) if q.part_mode == "alternatives" else sum(marks)
+
+
+def sync_part_marks(exam: Exam) -> None:
+    """A question made of parts carries the marks its parts give it, so OR alternatives are never counted twice."""
+    for q in exam.questions:
+        total = part_marks_total(q)
+        if total is not None:
+            q.marks = total
+
+
+def section_marks(exam: Exam) -> list[dict]:
+    """Each section's computed marks next to what its heading declares ("5 x 14 = 70 Marks")."""
+    out = []
+    for s in exam.sections:
+        qs = [q for q in exam.questions if q.section_id == s.id]
+        out.append({"id": s.id, "title": s.title, "questions": len(qs), "computed_marks": sum(q.marks for q in qs),
+                    "declared_questions": s.declared_questions, "declared_marks": s.declared_total})
+    return out
+
+
 def validate_exam(exam: Exam) -> Exam:
     sec_ids = {s.id for s in exam.sections}
     sync_associations(exam)
+    sync_part_marks(exam)
     waiting: dict[str, int] = {}
     for a in exam.unassigned_assets:
         if a.association and a.association.method != "teacher_excluded" and a.association.suggested_question_id:
@@ -175,5 +204,6 @@ def exam_stats(exam: Exam) -> dict:
         "passage_linked": sum(1 for q in qs if q.passage_id),
         "sections": len(exam.sections),
         "computed_total_marks": computed_total,
+        "section_marks": section_marks(exam),
         "issue_counts": dict(issue_counts.most_common()),
     }

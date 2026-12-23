@@ -176,6 +176,9 @@ class Section(BaseModel):
     title: str = ""
     instructions: str = ""
     marks_per_question: Optional[float] = None
+    # as printed in the heading, e.g. "PART- B (5 x 14 = 70 Marks)": 5 questions, 70 marks
+    declared_questions: Optional[int] = None
+    declared_total: Optional[float] = None
 
 
 class Passage(BaseModel):
@@ -189,7 +192,9 @@ class ExamMetadata(BaseModel):
     """Document information that is not a question (paper header, form fields)."""
 
     subtitle: str = ""  # e.g. "Practice Assessment", "Half-yearly examination 2024"
-    fields: dict[str, str] = Field(default_factory=dict)  # other "Label: value" header lines (paper code, date, ...)
+    # other "Label: value" header lines; recognised ones use fixed keys:
+    # "Question code", "Course code", "Department", "Regulation"
+    fields: dict[str, str] = Field(default_factory=dict)
     candidate_fields: list[str] = Field(default_factory=list)  # blanks for the candidate, e.g. "Candidate name"
     header_lines: list[str] = Field(default_factory=list)  # other header text that is not an instruction
 

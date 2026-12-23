@@ -82,7 +82,7 @@ META_LABELS = [
     ("institution", r"institution|school|college|university|centre|center"),
     ("candidate", r"candidate(?:'s)?\s+(?:name|id|number|no\.?)|student(?:'s)?\s+(?:name|id|number|no\.?)|name\s+of\s+(?:the\s+)?candidate"
                   r"|roll\s*(?:no\.?|number)|register\s*(?:no\.?|number)|reg\.?\s*no\.?|admission\s*(?:no\.?|number)|signature(?:\s+of\s+\w+)?|name"),
-    ("field", r"date|paper\s+code|course\s+code|subject\s+code|exam(?:ination)?\s+code|set|series|version|session|term|exam(?:ination)?|paper|test"),
+    ("field", r"q(?:uestion)?\.?\s*(?:paper\s+)?code|qp\s*code|date|paper\s+code|course\s+code|subject\s+code|exam(?:ination)?\s+code|set|series|version|session|term|exam(?:ination)?|paper|test"),
 ]
 _META_LABEL_RE = re.compile(r"\b(?:" + "|".join(f"(?P<{k}{i}>{p})" for i, (k, p) in enumerate(META_LABELS)) + r")(?![\w])", re.I)
 # a question header on its own line: "Question 3", "Q.3", "### Question 3"
@@ -128,6 +128,23 @@ CALC_HINTS = re.compile(r"\b(calculate|compute|evaluate\s+the|find\s+the\s+(?:va
 # a paper-kind line printed above or below the title ("PRACTICE ASSESSMENT / SAMPLE FILE", "Half-yearly examination")
 PAPER_KIND = re.compile(r"\b(assessment|examination|exam|test|quiz|question\s+paper|practice|mock|sample|model\s+paper|worksheet|"
                         r"half[\s-]*yearly|annual|mid[\s-]*term|term[\s-]*end|unit\s+test|revision|fixture)\b", re.I)
+# university paper header lines (each a whole line)
+SEMESTER_LINE = re.compile(
+    r"^\s*(?:(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|\d{1,2}\s*(?:st|nd|rd|th)|[IVX]{1,4})\s+semester"
+    r"|semester\s*[:\-–]?\s*(?:[IVX]{1,4}|\d{1,2}))\s*$", re.I)
+COURSE_LINE = re.compile(r"^\s*([A-Z]{2,5}\s?\d{3,6}[A-Z]?)\s*[–—:\-]\s*(\S.{2,100}?)\s*$")  # "ME18701 – FINITE ELEMENT ANALYSIS"
+DEPARTMENT_LINE = re.compile(
+    r"^\s*(?:\(\s*((?:department\s+of\s+)?[A-Za-z][A-Za-z&,.\s]{2,60}?\b(?:engineering|technology|sciences?|studies|management|"
+    r"commerce|arts|pharmacy|architecture|medicine))\s*\)|((?:department\s+of\s+)?[A-Za-z][A-Za-z&,.\s]{2,60}?\b(?:engineering|technology)))\s*$",
+    re.I)
+# a row of the course-outcome table; the trailing digit is its RBT-level column
+COURSE_OUTCOME = re.compile(r"^\s*CO\s*[-.]?\s*(\d{1,2})\s*[:.\-–]?\s+([A-Za-z].*?)(?:\s+\d)?\s*$")
+REGULATION_LINE = re.compile(r"^\s*\(?\s*regulations?\s*[:\-–]?\s*([\w/.\- ]{2,30}?)\s*\)?\s*$", re.I)
+# the printed column headers of a marks / outcome table: "CO RBT", "LEVEL", "Marks CO RBT", "COURSE STATEMENT RBT".
+# They are layout, never a section, a title or a value.
+_COL_WORD = r"(?:course|outcomes?|statements?|rbt|level|co|marks?|bloom'?s|bl|bt|k[-\s]?level|cognitive|q\.?\s*no\.?|sl\.?\s*no\.?)"
+COLUMN_HEADER = re.compile(rf"^\s*{_COL_WORD}(?:\s+{_COL_WORD})*\s*$", re.I)
+_COL_KEY = re.compile(r"\b(?:rbt|level|co|bt|bl|k[-\s]?level|outcomes?|statements?)\b", re.I)
 CHOOSE_LINE = re.compile(r"^\s*(?:choose|select|pick|mark)\s+(?:the\s+)?(?:correct|right|best|appropriate)\s+(?:option|answer|alternative|code)s?\b", re.I)
 
 SECTION_TYPE_HINTS = [
@@ -152,6 +169,10 @@ PART_START = re.compile(r"^\s*(?:\(\s*([a-h])\s*\)|([a-h])\))\s*(\S.*)$", re.S)
 # marks and outcome columns printed at the end of a part's first line: "… over   <b>(14)</b>   <b>1</b>   <b>3</b>"
 _FMT = r"</?(?:b|strong|i|em|u|span)>"
 PART_MARKS_TAIL = re.compile(rf"(?:\s|{_FMT})*\(\s*(\d{{1,3}}(?:\.\d+)?)\s*\)(?:\s|{_FMT}|\d{{1,2}}(?![\d.]))*$")
+# a question's first line ending in the table's columns once column headers were printed:
+# "… models.   <b>1</b>   <b>2</b>" (CO, RBT level) or "… for the   <b>(10)</b>   <b>1</b>   <b>3</b>" (marks, CO, RBT level)
+QUESTION_COLUMNS_TAIL = re.compile(
+    rf"(?:\s|{_FMT})+(?:\(\s*(\d{{1,3}}(?:\.\d+)?)\s*\)(?:\s|{_FMT})+)?(\d{{1,2}})(?:\s|{_FMT})+(\d)(?:\s|{_FMT})*$")
 
 
 def _label_index(label: str) -> int:
@@ -209,6 +230,8 @@ class Segmenter:
         self.title_block = False  # the previous block was the title (for two-line titles)
         self.title_locked = False  # metadata seen: later short lines are not title continuations
         self.title_from_kind = False  # the provisional title is a paper-kind line ("PRACTICE ASSESSMENT")
+        self.outcome_open = False  # the previous header block was a course-outcome row (its text may wrap)
+        self.columns: set[str] = set()  # table column headers printed in the current section ("co", "rbt", "level", "marks")
         self.next: Optional[Block] = None  # look-ahead
         self.cmap: list[dict] = []
         self.counts: dict[str, int] = {}
@@ -252,6 +275,12 @@ class Segmenter:
             if self.cur is not None:
                 self.cur.or_pending = True
                 self.cur.q.part_mode = "alternatives"
+            return
+
+        # ---- printed column headers ("CO RBT" / "LEVEL" / "Marks CO RBT"): layout, not content ----
+        if self.mode != "answer_key" and b.kind != "table" and len(plain) <= 60 and COLUMN_HEADER.match(plain) and _COL_KEY.search(plain):
+            self._mark(b, "column_header")
+            self.columns.update(w.lower() for w in re.findall(r"[A-Za-z]+", plain))
             return
 
         # ---- teacher-only material / answer-key section -------------
@@ -464,6 +493,8 @@ class Segmenter:
         elif kind == "institution" and not r.institution:
             r.institution = value[:160]
         else:
+            if re.fullmatch(r"q(?:uestion)?\.?\s*(?:paper\s+)?code|qp\s*code", label.strip(), re.I):
+                label = "Question code"
             r.metadata.fields[label[:60]] = value[:200]
 
     def _consume_header(self, b: Block, plain: str, was_title: bool) -> bool:
@@ -503,6 +534,31 @@ class Segmenter:
                 self.mode = "instructions"
                 return self._consume_instruction(b, plain)
             return False
+        # a label printed on its own ("Reg. No." above the register-number boxes) is a form field, never a title or a value
+        lab = _META_LABEL_RE.fullmatch(plain.rstrip(":：._ ").strip())
+        if lab:
+            kind = self._label_kind(lab)
+            if kind == "candidate":
+                r.metadata.candidate_fields.append(re.sub(r"[\s:：_…-]+$", "", plain)[:60])  # "Reg. No." / "Candidate name"
+                self._mark(b, "candidate_field")
+            else:
+                self._mark(b, "header_label")
+            return True
+        if self._consume_university_header(b, plain):
+            return True
+        # course-outcome table: "CO 1 The students will … on   3" and its wrapped line "mechanical systems."
+        was_outcome, self.outcome_open = self.outcome_open, False
+        om = COURSE_OUTCOME.match(plain)
+        if om:
+            r.metadata.header_lines.append(f"CO{om.group(1)}: {om.group(2).strip()}"[:300])
+            self.outcome_open = True
+            self._mark(b, "course_outcome")
+            return True
+        if was_outcome and b.kind != "heading" and plain[:1].islower() and len(plain) <= 120 and r.metadata.header_lines:
+            r.metadata.header_lines[-1] = f"{r.metadata.header_lines[-1]} {plain}"[:300]
+            self.outcome_open = True
+            self._mark(b, "course_outcome")
+            return True
         pairs = self._meta_pairs(plain)
         if pairs:
             for kind, label, value in pairs:
@@ -555,6 +611,35 @@ class Segmenter:
         r.metadata.header_lines.append(plain[:200])
         self._mark(b, "header_text")
         return True
+
+    def _consume_university_header(self, b: Block, plain: str) -> bool:
+        """Whole-line header entries of university papers: "Seventh Semester", "ME18701 – FINITE ELEMENT ANALYSIS",
+        "(Mechanical Engineering)", "(Regulation 2018/2018A)". Each is metadata, so none of them becomes the title."""
+        r = self.res
+        if SEMESTER_LINE.match(plain):
+            if not r.academic_level:
+                r.academic_level = plain.strip()[:80]
+            self._mark(b, "exam_metadata")
+            return True
+        m = COURSE_LINE.match(plain)
+        if m and not PAPER_KIND.search(m.group(2)):
+            if not r.subject:
+                r.subject = re.sub(r"\s+", " ", plain).strip()[:80]
+            r.metadata.fields.setdefault("Course code", m.group(1).replace(" ", ""))
+            self._mark(b, "exam_metadata")
+            return True
+        m = REGULATION_LINE.match(plain)
+        if m:
+            r.metadata.fields.setdefault("Regulation", m.group(1).strip())
+            self._mark(b, "exam_metadata")
+            return True
+        m = DEPARTMENT_LINE.match(plain)
+        if m and not INSTITUTION.search(plain):  # "Department of …" lines keep their existing institution handling
+            dept = (m.group(1) or m.group(2)).strip()
+            r.metadata.fields.setdefault("Department", re.sub(r"\s+", " ", dept)[:120])
+            self._mark(b, "exam_metadata")
+            return True
+        return False
 
     def _looks_like_question(self, b: Block, plain: str) -> bool:
         """Evidence that a numbered line is a question rather than an instruction."""
@@ -644,6 +729,12 @@ class Segmenter:
         self.passage = None
         self.passage_open = False
         self.section = Section(title=plain[:160], marks_per_question=self._section_marks(plain))
+        dm = SECTION_MARKS[0].search(plain)  # "(5 x 14 = 70 Marks)": 5 questions worth 70 marks in all
+        if dm:
+            self.section.declared_questions = int(dm.group(1))
+            tot = re.search(r"=\s*(\d+(?:\.\d+)?)", plain[dm.start():])
+            self.section.declared_total = float(tot.group(1)) if tot else None
+        self.columns = set()  # each section prints its own column headers
         self.section_hint = hint_type
         self.res.sections.append(self.section)
         self.last_number = None
@@ -678,7 +769,7 @@ class Segmenter:
             if n != self.last_number + 1 and n != 1 and abs(n - self.last_number) > 3 and not b.kind == "heading":
                 return None
         # preserve rich formatting: strip the number prefix from the rich text
-        rich = _strip_prefix_rich(b.text, len(b.plain) - len(rest_plain))
+        rich = _strip_prefix_rich(b.text, b.plain[: len(b.plain) - len(rest_plain)])
         return number, rich
 
     def _looks_like_option_list_item(self, b: Block) -> bool:
@@ -725,6 +816,7 @@ class Segmenter:
         if pm and (pm.group(1) or pm.group(2)) == "a" and not _split_inline_options(rich)[1]:
             self._start_part(qb, "a", _strip_part_label(rich, "a"), b)
             return
+        rich = self._take_column_values(qb, rich)
         head = QHEAD_META.match(to_plain(rich))
         if head and (b.kind == "heading" or b.emphasis or len(to_plain(rich)) < 60) and (head.group(1) or not to_plain(rich).strip()):
             # "Question 6 — 2 marks — Multiple select": a header line, the question text follows
@@ -735,6 +827,21 @@ class Segmenter:
                 q.metadata["declared_type"] = head.group(2).strip()
             return
         self._add_question_text(rich, b)
+
+    def _take_column_values(self, qb: _QBuild, rich: str) -> str:
+        """Once the section printed column headers (CO / RBT level / Marks), the first line of each question ends
+        with those columns' values. They are question metadata, not question text."""
+        if not (self.columns & {"co", "rbt", "level", "bt", "bl"}):
+            return rich
+        m = QUESTION_COLUMNS_TAIL.search(rich)
+        if not m or not to_plain(rich[: m.start()]).strip():
+            return rich
+        if m.group(1):
+            qb.q.marks = float(m.group(1))
+            qb.q.metadata["marks_source"] = "marks column"
+        qb.q.metadata["course_outcome"] = f"CO{m.group(2)}"
+        qb.q.metadata["rbt_level"] = m.group(3)
+        return re.sub(r"<(b|strong|i|em|u|span)>\s*</\1>", "", rich[: m.start()]).strip()
 
     OCR_LINE_THRESHOLD = 0.9
 
@@ -924,7 +1031,7 @@ class Segmenter:
             # avoid treating "A. Haber process 1. Fe" (match rows) as options for match questions
             if qb.q.match is None and self._match_row(plain):
                 return
-            body = _strip_prefix_rich(b.text, len(plain) - len(om.group(4)))
+            body = _strip_prefix_rich(b.text, plain[: len(plain) - len(om.group(4))])
             stem, more = _split_inline_options(body, first_label=label)
             if more:
                 self._add_option(label, stem, b, emphasised=b.emphasis)
@@ -1014,7 +1121,7 @@ class Segmenter:
             for c, rc in zip(cells, rich_cells):
                 om = OPT_START.match(c)
                 label = om.group(1) or om.group(2) or om.group(3)
-                body = _strip_prefix_rich(rc, len(c) - len(om.group(4)))
+                body = _strip_prefix_rich(rc, c[: len(c) - len(om.group(4))])
                 self._add_option(label, body, b)
             return
         # 2. match-the-following table
@@ -1585,9 +1692,13 @@ def _strip_part_label(rich: str, label: str) -> str:
     return re.sub(r"<(b|strong|i|em|u|span)>\s*</\1>", "", out).strip()
 
 
-def _strip_prefix_rich(rich: str, n_plain_chars: int) -> str:
-    """Remove the first n plain-text characters from rich text, keeping tags."""
-    if n_plain_chars <= 0:
+def _strip_prefix_rich(rich: str, prefix_plain: str) -> str:
+    """Remove the plain-text prefix `prefix_plain` (e.g. "16. ") from rich text, keeping tags.
+
+    Only non-whitespace characters are counted: the plain text has its whitespace collapsed and stripped,
+    while the rich text may keep it ("    <b>16.</b>   Discuss …")."""
+    n = sum(1 for ch in prefix_plain if not ch.isspace())
+    if n <= 0:
         return rich
     out = []
     i = 0
@@ -1600,7 +1711,10 @@ def _strip_prefix_rich(rich: str, n_plain_chars: int) -> str:
             out.append(rich[i:j + 1])
             i = j + 1
             continue
-        if removed < n_plain_chars:
+        if removed < n:
+            if rich[i].isspace():
+                i += 1
+                continue
             if rich[i] == "&":
                 j = rich.find(";", i)
                 if 0 < j - i < 10:
