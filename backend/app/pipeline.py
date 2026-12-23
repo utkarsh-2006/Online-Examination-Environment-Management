@@ -347,6 +347,7 @@ def _to_exam(exam_id: str, job: Job, fmt: str, res: ImportResult) -> Exam:
         duration_minutes=res.duration_minutes or max(10, min(180, int(n * 1.0) or 30)),
         total_marks=res.total_marks, languages=res.languages or ["en"], metadata=res.metadata, sections=res.sections,
         passages=res.passages, questions=res.questions, teacher_material=res.teacher_material, import_report=report,
+        unassigned_assets=res.unassigned_assets,
     )
     if res.total_marks and res.questions:
         computed = sum(q.marks for q in res.questions)
@@ -356,6 +357,11 @@ def _to_exam(exam_id: str, job: Job, fmt: str, res: ImportResult) -> Exam:
     for q in exam.questions:
         q.source.document = job.filename
         q.source.format = fmt
+        for p in q.parts:
+            p.source.document = job.filename
+            p.source.format = fmt
+    for a in exam.unassigned_assets:
+        a.source_document = a.source_document or job.filename
     if n > 150:
         # large question banks: sensible default selection the teacher can change on the configuration screen
         exam.settings.question_limit = 50

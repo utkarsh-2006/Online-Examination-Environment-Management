@@ -58,7 +58,11 @@ def generate(exam: Exam) -> dict:
                        "right_translations": {k: [v[i] for i in right if i < len(v)] for k, v in q.match.right_translations.items()}}
                       if q.match else None),
             "assertion": q.assertion, "reason": q.reason, "passage_id": q.passage_id, "marks": q.marks,
-            "section_id": q.section_id, "assets": [a.model_dump() for a in q.assets],
+            "section_id": q.section_id, "assets": [_public_asset(a) for a in q.assets],
+            # lettered parts with their own figures; "alternatives" = the student answers one of them
+            "parts": [{"id": p.id, "label": p.label, "text": p.text, "marks": p.marks, "assets": [_public_asset(a) for a in p.assets]}
+                      for p in q.parts],
+            "part_mode": q.part_mode,
             "source": {"document": q.source.document, "format": q.source.format, "page": q.source.page, "locator": q.source.locator},
             "auto_gradable": q.type in OBJECTIVE_TYPES and q.answer.status in TRUSTED and bool(q.answer.option_ids or q.answer.text or q.answer.pairs),
         })
@@ -76,7 +80,7 @@ def generate(exam: Exam) -> dict:
         "declared_total_marks": exam.total_marks,
         "negative_marking": s.negative_marking.model_dump(),
         "sections": [sec.model_dump() for sec in exam.sections if sec.id in used_secs],
-        "passages": [p.model_dump() for p in exam.passages if p.id in used_psg],
+        "passages": [{**p.model_dump(exclude={"assets"}), "assets": [_public_asset(a) for a in p.assets]} for p in exam.passages if p.id in used_psg],
         "questions": questions, "generated_at": now_iso(), "seed": seed,
         "source_document": exam.import_report.filename if exam.import_report else "",
         "source_format": exam.import_report.format if exam.import_report else "",
@@ -85,6 +89,11 @@ def generate(exam: Exam) -> dict:
     }
     save_json(GENERATED, paper_id, {"paper": paper, "key": key})
     return paper
+
+
+def _public_asset(a) -> dict:
+    """What a student paper needs of an image: no source positions, page previews or association notes."""
+    return {"id": a.id, "kind": a.kind, "url": a.url, "caption": a.caption, "width": a.width, "height": a.height}
 
 
 def _norm(t: str) -> str:

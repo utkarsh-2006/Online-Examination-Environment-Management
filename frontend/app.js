@@ -119,13 +119,34 @@ function richNode(html, tag = "div", cls = "") {
 }
 const plain = (html) => (html ? new DOMParser().parseFromString(`<body>${html}</body>`, "text/html").body.textContent.replace(/\s+/g, " ").trim() : "");
 
+const SAFE_IMG = /^\/api\/assets\/[a-z]+_[0-9a-f]{10}\/img_[0-9a-f]{10}\.png$/;
+const SAFE_PAGE = /^\/api\/assets\/[a-z]+_[0-9a-f]{10}\/page_\d{1,4}\.png$/;
+const imgOk = (a) => a.kind === "image" && SAFE_IMG.test(a.url || "");
+
+function assetFigure(a) {
+  return imgOk(a)
+    ? h("figure", { style: { margin: 0 } }, h("img", { src: a.url, alt: a.caption || "question image", loading: "lazy" }),
+        a.caption ? h("figcaption", { class: "small muted" }, a.caption) : null)
+    : h("div", { class: "ext-img" }, "⚠ Image not included in the upload (not fetched for safety): ", h("span", { class: "mono" }, a.url || a.caption || "unknown"));
+}
+
 function assetNodes(assets) {
   if (!assets || !assets.length) return null;
-  return h("div", { class: "assets" }, assets.map((a) =>
-    a.kind === "image" && /^\/api\/assets\/[a-z]+_[0-9a-f]{10}\/img_[0-9a-f]{10}\.png$/.test(a.url)
-      ? h("figure", { style: { margin: 0 } }, h("img", { src: a.url, alt: a.caption || "question image", loading: "lazy" }),
-          a.caption ? h("figcaption", { class: "small muted" }, a.caption) : null)
-      : h("div", { class: "ext-img" }, "⚠ Image not included in the upload (not fetched for safety): ", h("span", { class: "mono" }, a.url || a.caption || "unknown"))));
+  return h("div", { class: "assets" }, assets.map(assetFigure));
+}
+
+// lettered parts of a question; alternatives are printed with "OR" between them (student view and editor)
+function partsNode(q, assetsOf, textOf = (p) => p.text) {
+  if (!q.parts || !q.parts.length) return null;
+  return h("div", { class: "parts" },
+    q.part_mode === "alternatives" ? h("div", { class: "small muted" }, `Answer either ${q.parts.map((p) => `(${p.label})`).join(" or ")}.`) : null,
+    q.parts.map((p, i) => [
+      i > 0 && q.part_mode === "alternatives" ? h("div", { class: "or-sep" }, h("span", null, "OR")) : null,
+      h("div", { class: "part" },
+        h("div", { class: "part-head" }, h("b", { class: "part-label" }, `(${p.label || "?"})`),
+          p.marks !== null && p.marks !== undefined ? h("span", { class: "small muted" }, `${p.marks} mark${p.marks === 1 ? "" : "s"}`) : null),
+        richNode(textOf(p), "div", "qtext"), assetsOf(p)),
+    ]));
 }
 
 // ---------------------------------------------------------------- routing ----
@@ -405,10 +426,13 @@ function filteredQuestions(exam) {
       if (f.status === "missing" && q.answer.status !== "missing") return false;
       if (f.status === "uncertain" && q.answer.status !== "uncertain") return false;
       if (f.status === "lowconf" && q.confidence >= 0.7) return false;
-      if (f.status === "images" && !q.assets.length) return false;
+      if (f.status === "images" && !q.assets.length && !(q.parts || []).some((p) => p.assets.length)) return false;
+      if (f.status === "imgcheck" && ![...q.assets, ...(q.parts || []).flatMap((p) => p.assets)].some((a) => a.association && a.association.confidence === "medium")
+        && !(q.validation?.issues || []).some((i) => ["image_unassigned", "figure_missing"].includes(i.code))) return false;
       if (f.status === "ok" && st !== "ok") return false;
     }
-    if (needle && !(plain(q.text) + " " + Object.values(q.translations || {}).map(plain).join(" ") + " " + q.options.map((o) => plain(o.text)).join(" ")).toLowerCase().includes(needle)) return false;
+    if (needle && !(plain(q.text) + " " + Object.values(q.translations || {}).map(plain).join(" ") + " " + q.options.map((o) => plain(o.text)).join(" ")
+      + " " + (q.parts || []).map((p) => plain(p.text)).join(" ")).toLowerCase().includes(needle)) return false;
     return true;
   });
 }
@@ -449,7 +473,7 @@ function drawEditor(exam) {
   const fType = h("select", { onchange: (e) => setFilter("type", e.target.value) }, h("option", { value: "" }, "All types"),
     Object.entries(TYPE_LABELS).map(([k, v]) => h("option", { value: k, selected: ed.filter.type === k }, v)));
   const fStatus = h("select", { onchange: (e) => setFilter("status", e.target.value) },
-    [["", "All statuses"], ["review", "Needs review / errors"], ["error", "Errors only"], ["missing", "Answer missing"], ["uncertain", "Answer uncertain"], ["lowconf", "Low confidence"], ["images", "With images"], ["ok", "Validated OK"]]
+    [["", "All statuses"], ["review", "Needs review / errors"], ["error", "Errors only"], ["missing", "Answer missing"], ["uncertain", "Answer uncertain"], ["lowconf", "Low confidence"], ["images", "With images"], ["imgcheck", "Images to check"], ["ok", "Validated OK"]]
       .map(([k, v]) => h("option", { value: k, selected: ed.filter.status === k }, v)));
   const fSection = exam.sections.length ? h("select", { onchange: (e) => setFilter("section", e.target.value) }, h("option", { value: "" }, "All sections"),
     exam.sections.map((s) => h("option", { value: s.id, selected: ed.filter.section === s.id }, s.title.slice(0, 60)))) : null;
@@ -491,6 +515,7 @@ function drawEditor(exam) {
         h("div", { class: "filters" }, fSearch, fType, fStatus, fSection, h("span", { class: "spacer" }),
           h("button", { class: "btn", onclick: () => addQuestion() }, "+ Add question")),
         strip,
+        unassignedPanel(exam),
         listEl,
         h("div", { class: "savebar" }, saveState, h("span", { class: "spacer" }),
           h("button", { class: "btn", onclick: async () => { await saveExam(); drawEditor(state.exam); } }, h("span", { class: "desk-only" }, "Save & re-validate"), h("span", { class: "mob-only" }, "Save")),
@@ -503,7 +528,7 @@ function drawEditor(exam) {
       id: newId("q"), number: String(state.exam.questions.length + 1), type: "mcq_single", text: "", translations: {},
       options: [0, 1, 2, 3].map((i) => ({ id: newId("opt"), label: LETTERS[i], text: "", translations: {} })),
       answer: { status: "missing", option_ids: [], text: [], pairs: {}, raw: "", note: "" }, match: null, assertion: "", reason: "",
-      passage_id: null, marks: 1, negative_marks: null, section_id: ed.filter.section || null, assets: [], explanation: "",
+      passage_id: null, marks: 1, negative_marks: null, section_id: ed.filter.section || null, assets: [], parts: [], part_mode: "all", explanation: "",
       source: { document: "(added by teacher)", format: "manual", page: null, locator: "editor", excerpt: "" },
       confidence: 1, type_confidence: 1, validation: { status: "needs_review", issues: [] }, metadata: { added_by_teacher: true },
     };
@@ -515,6 +540,142 @@ function drawEditor(exam) {
     drawList();
     setTimeout(() => document.getElementById(`q-${q.id}`)?.scrollIntoView({ behavior: "smooth" }), 50);
   }
+}
+
+// ------------------------------------------------- image association review ---
+// Every extracted image carries where it came from (page, position, caption) and why it was placed
+// where it is. Teachers can check the source page, move, reorder or detach images, and decide the
+// ones the importer could not match with confidence. Nothing here is guessed automatically.
+const CONF_LABELS = {
+  high: ["Matched by caption / reference", "b-ok"], medium: ["Placed by layout — check", "b-warn"],
+  low: ["Needs your decision", "b-err"], teacher: ["Set by you", "b-brand"],
+};
+const targetName = (q, p) => `Q${q.number || "?"}${p && p.label ? `(${p.label})` : ""}`;
+
+function imageTargets(exam) {
+  const out = [];
+  for (const q of exam.questions) {
+    const snippet = plain(q.text || (q.parts?.[0]?.text ?? "")).slice(0, 48);
+    if (!q.parts || !q.parts.length) out.push({ key: `${q.id}|`, q, p: null, label: `${targetName(q)} — ${snippet}` });
+    else {
+      out.push({ key: `${q.id}|`, q, p: null, label: `${targetName(q)} (whole question)` });
+      for (const p of q.parts) out.push({ key: `${q.id}|${p.id}`, q, p, label: `${targetName(q, p)} — ${plain(p.text).slice(0, 48)}` });
+    }
+  }
+  return out;
+}
+
+function detachAsset(exam, a) {
+  const drop = (list) => { const i = list.indexOf(a); if (i >= 0) list.splice(i, 1); };
+  for (const q of exam.questions) { drop(q.assets); for (const p of q.parts || []) drop(p.assets); }
+  drop(exam.unassigned_assets);
+}
+
+function placeAsset(exam, a, q, p) {
+  detachAsset(exam, a);
+  (p ? p.assets : q.assets).push(a);
+  const prev = a.association || {};
+  a.association = { ...prev, question_id: q.id, part_id: p ? p.id : null, target: targetName(q, p), confidence: "teacher", method: "teacher",
+    evidence: `attached to ${targetName(q, p)} by the teacher` + (prev.evidence && prev.method !== "teacher" ? ` (importer: ${prev.evidence})` : ""),
+    suggested_question_id: null, suggested_part_id: null, suggested_target: "" };
+  markDirty();
+}
+
+function unassignAsset(exam, a, q, p) {
+  detachAsset(exam, a);
+  exam.unassigned_assets.push(a);
+  a.association = { ...(a.association || {}), question_id: null, part_id: null, target: "", confidence: "low", method: "teacher",
+    evidence: `removed from ${targetName(q, p)} by the teacher`, suggested_question_id: q.id, suggested_part_id: p ? p.id : null, suggested_target: targetName(q, p) };
+  markDirty();
+}
+
+function showSourcePage(a) {
+  if (!SAFE_PAGE.test(a.page_url || "")) { toast("No preview of the source page is available for this image.", true); return; }
+  const wrap = h("div", { class: "page-wrap" }, h("img", { src: a.page_url, alt: `Source page ${a.page}` }));
+  if (a.bbox && a.page_size) {
+    const [x0, y0, x1, y1] = a.bbox, [W, H] = a.page_size;
+    wrap.append(h("div", { class: "bbox", title: "Where this image is on the page",
+      style: { left: `${(100 * x0) / W}%`, top: `${(100 * y0) / H}%`, width: `${(100 * (x1 - x0)) / W}%`, height: `${(100 * (y1 - y0)) / H}%` } }));
+  }
+  const close = () => { ov.remove(); document.removeEventListener("keydown", esc); };
+  const esc = (e) => { if (e.key === "Escape") close(); };
+  const ov = h("div", { class: "modal-bg", role: "dialog", "aria-modal": "true", "aria-label": `Source page ${a.page}`, onclick: (e) => { if (e.target === ov) close(); } },
+    h("div", { class: "modal" },
+      h("div", { class: "row" }, h("b", null, `${a.source_document || "Source document"} — page ${a.page}`),
+        h("span", { class: "small muted" }, "the outlined area is this image"), h("span", { class: "spacer" }),
+        h("button", { class: "btn sm", onclick: close }, "Close")),
+      wrap));
+  document.addEventListener("keydown", esc);
+  document.body.append(ov);
+  ov.querySelector("button").focus();
+}
+
+function assetMeta(a) {
+  const as = a.association || {};
+  const [cl, cc] = CONF_LABELS[as.method === "teacher_excluded" ? "teacher" : as.confidence] || ["Not checked", "b-info"];
+  return h("div", { class: "asset-meta small" },
+    h("div", { class: "row", style: { gap: "4px" } }, h("span", { class: "badge " + cc }, as.method === "teacher_excluded" ? "Not part of any question" : cl),
+      a.page ? h("span", { class: "muted" }, `page ${a.page}`) : null, a.figure ? h("span", { class: "muted" }, `· figure ${a.figure}`) : null),
+    as.evidence ? h("div", { class: "muted" }, as.evidence) : null);
+}
+
+function assetTools(a, extra) {
+  return h("div", { class: "row asset-tools" },
+    imgOk(a) ? h("a", { class: "btn sm ghost", href: a.url, target: "_blank", rel: "noopener" }, "Open image") : null,
+    a.page_url ? h("button", { class: "btn sm ghost", onclick: () => showSourcePage(a) }, `Source page ${a.page || ""}`) : null,
+    extra);
+}
+
+function targetSelect(exam, label, onpick, current) {
+  return h("select", { class: "asset-move", "aria-label": label, onchange: (e) => {
+    const t = imageTargets(exam).find((x) => x.key === e.target.value);
+    if (t) onpick(t);
+  } }, h("option", { value: "" }, label), imageTargets(exam).filter((t) => t.key !== current).map((t) => h("option", { value: t.key }, t.label)));
+}
+
+// images attached to a question or one of its parts (editor)
+function editorAssets(q, p) {
+  const exam = state.exam;
+  const list = p ? p.assets : q.assets;
+  if (!list || !list.length) return null;
+  const redraw = (focusQ) => { drawEditor(exam); setTimeout(() => document.getElementById(`q-${focusQ.id}`)?.scrollIntoView({ block: "center" }), 30); };
+  return h("div", { class: "assets" }, list.map((a, i) => h("div", { class: "asset-card" + (a.association?.confidence === "medium" ? " check" : "") },
+    assetFigure(a), assetMeta(a),
+    assetTools(a, [
+      list.length > 1 ? h("button", { class: "btn sm ghost", "aria-label": "Move image earlier", disabled: i === 0, onclick: () => { [list[i - 1], list[i]] = [list[i], list[i - 1]]; markDirty(); redraw(q); } }, "↑") : null,
+      list.length > 1 ? h("button", { class: "btn sm ghost", "aria-label": "Move image later", disabled: i === list.length - 1, onclick: () => { [list[i + 1], list[i]] = [list[i], list[i + 1]]; markDirty(); redraw(q); } }, "↓") : null,
+      a.association?.confidence === "medium" ? h("button", { class: "btn sm", onclick: () => { placeAsset(exam, a, q, p); redraw(q); } }, "✓ Correct") : null,
+      targetSelect(exam, "Move to…", (t) => { placeAsset(exam, a, t.q, t.p); toast(`Image moved to ${targetName(t.q, t.p)}`); redraw(t.q); }, `${q.id}|${p ? p.id : ""}`),
+      h("button", { class: "btn sm ghost danger", onclick: () => { unassignAsset(exam, a, q, p); toast("Image removed from the question — it is under 'Images to assign'"); redraw(q); } }, "Remove"),
+    ]))));
+}
+
+// images the importer could not match with confidence: shown above the question list until decided
+function unassignedPanel(exam) {
+  const all = exam.unassigned_assets || [];
+  if (!all.length) return null;
+  const open = all.filter((a) => a.association?.method !== "teacher_excluded");
+  const excluded = all.filter((a) => a.association?.method === "teacher_excluded");
+  const redraw = () => drawEditor(exam);
+  const card = (a) => {
+    const as = a.association || {};
+    const sq = exam.questions.find((q) => q.id === as.suggested_question_id);
+    const sp = sq && (sq.parts || []).find((p) => p.id === as.suggested_part_id);
+    return h("div", { class: "asset-card" }, assetFigure(a), assetMeta(a),
+      assetTools(a, [
+        sq && as.method !== "teacher_excluded" ? h("button", { class: "btn sm", onclick: () => { placeAsset(exam, a, sq, sp || null); toast(`Image attached to ${targetName(sq, sp)}`); redraw(); } }, `Attach to ${targetName(sq, sp)}`) : null,
+        targetSelect(exam, "Attach to…", (t) => { placeAsset(exam, a, t.q, t.p); toast(`Image attached to ${targetName(t.q, t.p)}`); redraw(); }),
+        as.method !== "teacher_excluded"
+          ? h("button", { class: "btn sm ghost", onclick: () => { a.association = { ...as, method: "teacher_excluded", evidence: "marked by the teacher as not part of any question" }; markDirty(); redraw(); } }, "Not part of a question")
+          : h("button", { class: "btn sm ghost", onclick: () => { a.association = { ...as, method: "teacher", evidence: "returned to the queue by the teacher" }; markDirty(); redraw(); } }, "Undo"),
+      ]));
+  };
+  return h("div", { class: "panel unassigned" },
+    h("h3", { style: { margin: "0 0 4px" } }, `Images to assign (${open.length})`),
+    h("p", { class: "small muted", style: { margin: "0 0 8px" } }, "These images were extracted from the document but could not be matched to a question with confidence, so none of them was attached automatically. "
+      + "Check the source page, then attach each one to its question or part, or mark it as not part of any question."),
+    open.length ? h("div", { class: "assets" }, open.map(card)) : h("p", { class: "small" }, "All images have been decided."),
+    excluded.length ? h("details", null, h("summary", { class: "small muted" }, `${excluded.length} image(s) marked as not part of any question`), h("div", { class: "assets" }, excluded.map(card))) : null);
 }
 
 function answerSummary(q) {
@@ -540,6 +701,7 @@ function questionView(q, lang = null) {
   }
   box.append(richNode(q.text, "div", "qtext"));
   for (const [lg, t] of Object.entries(q.translations || {})) if (t && t !== q.text) box.append(h("div", { class: "qtext alt" }, h("span", { class: "badge b-info" }, LANG_NAMES[lg] || lg), " ", richNode(t, "span")));
+  box.append(partsNode(q, (p) => editorAssets(q, p)) || "");
   if (q.assertion || q.reason) box.append(h("div", { class: "ar" }, h("div", null, h("b", null, "Assertion (A): "), richNode(q.assertion, "span")), h("div", null, h("b", null, "Reason (R): "), richNode(q.reason, "span"))));
   if (q.match && (q.match.left.length || q.match.right.length)) {
     const n = Math.max(q.match.left.length, q.match.right.length);
@@ -566,7 +728,7 @@ function questionView(q, lang = null) {
   }
   if (q.answer.text?.length && !q.options.length) box.append(h("div", { class: "small", style: { marginTop: "6px" } }, h("b", null, "Answer / model answer: "), q.answer.text.join(" / ")));
   if (q.answer.pairs && Object.keys(q.answer.pairs).length && !q.options.length) box.append(h("div", { class: "small", style: { marginTop: "6px" } }, h("b", null, "Correct matching: "), answerSummary(q)));
-  box.append(assetNodes(q.assets) || "");
+  box.append(editorAssets(q, null) || "");
   if (q.explanation) box.append(h("div", { class: "small muted", style: { marginTop: "6px" } }, h("b", null, "Explanation: "), richNode(q.explanation, "span")));
   const ocrLines = q.metadata?.ocr_uncertain_lines;
   if (ocrLines?.length) box.append(h("div", { class: "small", style: { marginTop: "6px", color: "var(--warn)" } }, "Low-confidence OCR lines: ",
@@ -662,7 +824,19 @@ function editBox(q, redraw) {
     exam.sections.map((s) => h("option", { value: s.id, selected: q.section_id === s.id }, s.title.slice(0, 60))));
 
   box.append(h("div", { class: "grid cols-3" }, h("label", { class: "field" }, "Question type", typeSel), h("label", { class: "field" }, "Marks", marks), h("label", { class: "field" }, "Section", secSel)));
-  box.append(h("label", { class: "field" }, "Question text", richArea(q.text, (v) => { q.text = v; change(); })));
+  box.append(h("label", { class: "field" }, q.parts?.length ? "Common question text (before the parts, may be empty)" : "Question text", richArea(q.text, (v) => { q.text = v; change(); })));
+  if (q.parts?.length) {
+    box.append(h("label", { class: "field" }, "Parts", h("select", { onchange: (e) => { q.part_mode = e.target.value; change(); redraw(); } },
+      h("option", { value: "alternatives", selected: q.part_mode === "alternatives" }, "Alternatives — the student answers one (printed with OR)"),
+      h("option", { value: "all", selected: q.part_mode !== "alternatives" }, "Sub-parts — the student answers all of them"))));
+    for (const p of q.parts) {
+      box.append(h("div", { class: "part-edit" },
+        h("div", { class: "grid cols-3" },
+          h("label", { class: "field" }, "Part label", h("input", { type: "text", maxlength: 4, value: p.label, oninput: (e) => { p.label = e.target.value.trim(); change(); } })),
+          h("label", { class: "field" }, "Part marks", h("input", { type: "number", min: 0, step: 0.5, value: p.marks ?? "", onchange: (e) => { p.marks = e.target.value === "" ? null : parseFloat(e.target.value); change(); redraw(); } }))),
+        h("label", { class: "field" }, `Part (${p.label || "?"}) text`, richArea(p.text, (v) => { p.text = v; change(); }, 2))));
+    }
+  }
   for (const lg of Object.keys(q.translations || {})) {
     box.append(h("label", { class: "field" }, `Question text — ${LANG_NAMES[lg] || lg}`, richArea(q.translations[lg], (v) => { q.translations[lg] = v; if (lg === "en") q.text = v; change(); }, 2)));
   }
@@ -991,6 +1165,7 @@ async function viewPaper(paperId) {
       if (st2) qMain.append(richNode(st2, "div", "qtext alt"));
       if (q.assertion || q.reason) qMain.append(h("div", { class: "ar" }, h("div", null, h("b", null, "Assertion (A): "), richNode(q.assertion, "span")), h("div", null, h("b", null, "Reason (R): "), richNode(q.reason, "span"))));
       qMain.append(assetNodes(q.assets) || "");
+      qMain.append(partsNode(q, (p) => assetNodes(p.assets)) || "");
       if (q.match && (q.match.left.length || q.match.right.length)) {
         const lt = q.match.left_translations?.[S.lang] || [];
         const rt = q.match.right_translations?.[S.lang] || [];

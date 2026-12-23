@@ -152,7 +152,7 @@ def submit(paper_id: str, body: dict = Body(...)):
         raise HTTPException(404, "Paper not found")
 
 
-ASSET_NAME = re.compile(r"^img_[0-9a-f]{10}\.png$")
+ASSET_NAME = re.compile(r"^(?:img_[0-9a-f]{10}|page_\d{1,4})\.png$")  # extracted images and rendered page previews
 
 
 @app.get("/api/assets/{exam_id}/{name}")

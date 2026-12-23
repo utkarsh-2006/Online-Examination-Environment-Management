@@ -7,14 +7,17 @@ from __future__ import annotations
 
 from collections import Counter
 
+from .importers.figures import references
 from .richtext import to_plain
-from .schema import OBJECTIVE_TYPES, Exam, Question, Validation, ValidationIssue
+from .schema import OBJECTIVE_TYPES, AssetAssociation, Exam, Question, Validation, ValidationIssue
 
 
 def validate_question(q: Question) -> Validation:
     issues: list[ValidationIssue] = []
     reviewed = bool(q.metadata.get("reviewed"))
     for i in q.metadata.get("extraction_issues", []):
+        if i.get("code") in ("figure_missing", "image_unassigned"):
+            continue  # recomputed live below / in validate_exam
         sev = i.get("severity", "warning")
         if reviewed and sev != "error":
             sev = "info"
@@ -24,8 +27,24 @@ def validate_question(q: Question) -> Validation:
         issues.append(ValidationIssue(code=code, severity=sev, message=msg))  # type: ignore[arg-type]
 
     text = to_plain(q.text)
-    if not text and q.type != "assertion_reason" and not q.assets:
+    part_text = any(to_plain(p.text) for p in q.parts)
+    all_assets = list(q.assets) + [a for p in q.parts for a in p.assets]
+    if not text and not part_text and q.type != "assertion_reason" and not all_assets:
         add("empty_text", "error", "Question text is empty.")
+    for p in q.parts:
+        if not to_plain(p.text) and not p.assets:
+            add("empty_part", "error", f"Part ({p.label or '?'}) is empty.")
+    labels = [p.label for p in q.parts if p.label]
+    if len(labels) != len(set(labels)):
+        add("duplicate_part", "warning", "Two parts have the same label.")
+    # a question (or part) that talks about a figure but shows no image: live check, clears once an image is attached
+    for label, t, assets in [("", q.text, q.assets), *[(f"({p.label})", p.text, p.assets) for p in q.parts]]:
+        refs = references(to_plain(t))
+        if refs and not assets and not (label == "" and any(p.assets for p in q.parts)):
+            add("figure_missing", "warning", f"{'Part ' + label if label else 'The question'} refers to figure {', '.join(refs)}, "
+                                             "but no image is attached. Check 'Images to assign' or the source page.")
+    if any((a.association and a.association.confidence == "medium" and a.association.method != "teacher") for a in all_assets) and not reviewed:
+        add("image_layout_only", "info", "An image was placed by page layout only (no matching figure caption); check it is the right one.")
     if q.type == "assertion_reason" and not (q.assertion or text):
         add("empty_text", "error", "Assertion text is empty.")
 
@@ -66,7 +85,7 @@ def validate_question(q: Question) -> Validation:
 
     if q.confidence < 0.7 and not reviewed:
         add("low_confidence", "warning", f"Extraction confidence is low ({q.confidence:.0%}).")
-    if any(a.kind == "external_image" for a in q.assets):
+    if any(a.kind == "external_image" for a in all_assets):
         add("external_image", "warning", "An image is referenced but was not included in the upload.")
     if q.marks <= 0:
         add("marks", "warning", "Marks must be greater than zero.")
@@ -79,12 +98,52 @@ def validate_question(q: Question) -> Validation:
     return Validation(status=status, issues=issues)  # type: ignore[arg-type]
 
 
+def sync_associations(exam: Exam) -> None:
+    """Keep each image's association record consistent with where it actually is (after teacher edits)."""
+    for q in exam.questions:
+        for p in [None, *q.parts]:
+            for a in (p.assets if p is not None else q.assets):
+                if a.association is None:
+                    # images from structured sources (e.g. an HTML question bank) are inside their question's markup
+                    a.association = AssetAssociation(confidence="high", method="document_structure",
+                                                     evidence="the image is part of this question in the source markup")
+                a.association.question_id = q.id
+                a.association.part_id = p.id if p is not None else None
+                a.association.target = (f"Q{q.number}" if q.number else "question") + (f"({p.label})" if p is not None and p.label else "")
+                a.association.suggested_question_id = a.association.suggested_part_id = None
+                a.association.suggested_target = ""
+    qids = {q.id for q in exam.questions}
+    for a in exam.unassigned_assets:
+        if a.association is None:
+            a.association = AssetAssociation(confidence="low", method="teacher", evidence="removed from a question")
+        a.association.question_id = a.association.part_id = None
+        a.association.target = ""
+        if a.association.suggested_question_id not in qids:
+            a.association.suggested_question_id = a.association.suggested_part_id = None
+            a.association.suggested_target = ""
+
+
 def validate_exam(exam: Exam) -> Exam:
     sec_ids = {s.id for s in exam.sections}
+    sync_associations(exam)
+    waiting: dict[str, int] = {}
+    for a in exam.unassigned_assets:
+        if a.association and a.association.method != "teacher_excluded" and a.association.suggested_question_id:
+            waiting[a.association.suggested_question_id] = waiting.get(a.association.suggested_question_id, 0) + 1
     for q in exam.questions:
         if q.section_id and q.section_id not in sec_ids:
             q.section_id = None
         q.validation = validate_question(q)
+        if waiting.get(q.id):
+            # the extraction-time message is replaced by a live one that disappears once the teacher decides
+            q.validation.issues = [i for i in q.validation.issues if i.code != "image_unassigned"]
+            q.validation.issues.append(ValidationIssue(code="image_unassigned", severity="warning",
+                                                       message=f"{waiting[q.id]} image(s) found next to this question could not be matched "
+                                                               "with confidence. Decide under 'Images to assign' at the top of the list."))
+        else:
+            q.validation.issues = [i for i in q.validation.issues if i.code != "image_unassigned"]
+        sev = {i.severity for i in q.validation.issues}
+        q.validation.status = "error" if "error" in sev else "needs_review" if "warning" in sev else "ok"  # type: ignore[assignment]
     return exam
 
 
@@ -106,7 +165,12 @@ def exam_stats(exam: Exam) -> dict:
         "validation": {k: val.get(k, 0) for k in ("ok", "needs_review", "error")},
         "avg_confidence": round(sum(conf) / len(conf), 3) if conf else None,
         "low_confidence": sum(1 for c in conf if c < 0.7),
-        "with_images": sum(1 for q in qs if q.assets),
+        "with_images": sum(1 for q in qs if q.assets or any(p.assets for p in q.parts)),
+        "images": {
+            "attached": sum(len(q.assets) + sum(len(p.assets) for p in q.parts) for q in qs),
+            "unassigned": sum(1 for a in exam.unassigned_assets if not (a.association and a.association.method == "teacher_excluded")),
+            "excluded": sum(1 for a in exam.unassigned_assets if a.association and a.association.method == "teacher_excluded"),
+        },
         "with_translations": sum(1 for q in qs if q.translations),
         "passage_linked": sum(1 for q in qs if q.passage_id),
         "sections": len(exam.sections),

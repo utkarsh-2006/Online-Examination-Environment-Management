@@ -53,6 +53,12 @@ class AssetStore:
         self.count += 1
         return Asset(id=aid, kind="image", url=f"/api/assets/{self.exam_id}/{aid}.png", caption=caption[:200], page=page, width=w, height=h)
 
+    def save_page_png(self, page_no: int, png: bytes) -> str:
+        """Store a rendered preview of a source page (produced by PyMuPDF, not taken from the upload)."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / f"page_{int(page_no)}.png").write_bytes(png)
+        return f"/api/assets/{self.exam_id}/page_{int(page_no)}.png"
+
     _data_uri = re.compile(r"^data:image/(png|jpe?g|gif|webp|bmp);base64,(.+)$", re.I | re.S)
 
     def from_reference(self, src: str, alt: str = "", page: Optional[int] = None) -> Asset:

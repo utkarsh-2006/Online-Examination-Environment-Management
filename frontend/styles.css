@@ -162,6 +162,27 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #b7c5ff; border-c
 .src { font-size: 12px; color: var(--muted); margin-top: 8px; }
 .assets { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 8px; }
 .assets img { max-width: 320px; max-height: 220px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+/* question parts / alternatives */
+.parts { display: grid; gap: 8px; margin-top: 8px; }
+.part { border-left: 3px solid var(--line); padding: 2px 0 2px 10px; }
+.part-head { display: flex; gap: 8px; align-items: baseline; }
+.part-label { font-size: 14px; }
+.or-sep { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: .08em; }
+.or-sep::before, .or-sep::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
+.part-edit { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 6px; }
+/* image association review */
+.asset-card { display: grid; gap: 6px; align-content: start; max-width: 360px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+.asset-card.check { border-color: #e0a100; }
+.asset-card img { max-width: 100%; }
+.asset-meta { display: grid; gap: 2px; }
+.asset-tools { gap: 4px; flex-wrap: wrap; }
+.asset-move { max-width: 170px; font-size: 12.5px; padding: 3px 6px; }
+.panel.unassigned { border-color: var(--err); margin-bottom: 12px; }
+.modal-bg { position: fixed; inset: 0; background: rgba(15, 23, 42, .55); z-index: 50; display: flex; align-items: flex-start; justify-content: center; overflow: auto; padding: 24px 12px; }
+.modal { background: #fff; border-radius: 10px; padding: 12px; max-width: min(860px, 100%); width: 100%; display: grid; gap: 8px; }
+.page-wrap { position: relative; border: 1px solid var(--line); }
+.page-wrap img { display: block; width: 100%; height: auto; }
+.page-wrap .bbox { position: absolute; border: 3px solid #e0a100; background: rgba(224, 161, 0, .12); border-radius: 3px; pointer-events: none; }
 .ext-img { border: 1px dashed #c3cad8; border-radius: 6px; padding: 10px; font-size: 12px; color: var(--muted); max-width: 320px; }
 .edit-box { border-top: 1px solid var(--line); padding: 12px 14px; background: #fbfcfe; display: grid; gap: 10px; border-radius: 0 0 10px 10px; }
 .opt-edit { display: grid; grid-template-columns: 26px 30px 1fr auto; gap: 6px; align-items: center; }
