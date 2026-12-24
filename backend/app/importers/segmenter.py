@@ -36,7 +36,7 @@ from .blocks import Block
 # ----------------------------------------------------------------- patterns --
 Q_START = re.compile(
     r"^\s*(?:(?:Q(?:uestion)?|Qn|Ques)\s*\.?\s*(?:No\.?\s*)?(\d{1,3})\s*[.):\]\-–—]?\s+"  # Q1 / Q.1 / Question 1
-    r"|(\d{1,3})\s*[.)\]]\s+"  # 1. / 1) / 1]
+    r"|(\d{1,3})\s*[.)\]](?:\s+|(?=\(\s*(?:[a-h]|[ivx]{1,4})\s*\)))"  # 1. / 1) / 1] / "11.(a)"
     r"|\((\d{1,3})\)\s+)"  # (1)
     r"(\S.*)$",
     re.S,
@@ -162,6 +162,22 @@ SECTION_TYPE_HINTS = [
 
 LETTERS = "ABCDEFGH"
 
+# "For visually impaired students": a replacement version of the question printed for those candidates only.
+# It is not an extra question; it is kept as teacher reference.
+VISUALLY_IMPAIRED = re.compile(
+    r"^\s*for\s+(?:the\s+)?(?:visually\s+(?:impaired|challenged|handicapped)|blind|differently[\s-]+abled)\s+"
+    r"(?:students?|candidates?|learners?)\b", re.I)
+# a lettered item printed with no text after it ("A." above a picture option)
+LONE_OPTION_LABEL = re.compile(r"^\s*(?:\(([A-Ha-h])\)|([A-Ha-h])[.)])\s*$")
+LETTER_LABEL = re.compile(r"^\s*(?:\(([A-Ha-h])\)|([A-Ha-h])[.)])(?:\s*(\S.*))?$", re.S)
+# "Students to attempt either option A or B." / "Attempt either sub-part C or D." / "Attempt any one"
+CHOICE_LINE = re.compile(r"^\s*(?:students?\s+(?:to|may|should|must)\s+)?attempt\s+(?:either|any)\b", re.I)
+# a sub-item label at a line start, kept on its own line when sub-parts stay as printed text
+SUBITEM_START = re.compile(r"^\s*(?:\(?[ivx]{1,4}\)|[IVX]{1,4}[.)]|\(?[A-Ha-h][.)]|\([A-Ha-h]\))")
+# an equation whose text layer did not survive: equation-editor fallback glyphs ("¿", "∨" for |…|),
+# or a run of one/two-character tokens left by a stacked fraction or exponents ("7 2 z −1 + 1 8 z −2")
+GARBLED_MATH = re.compile(r"[¿∨]|(?:(?<=\s)|^)(?:[^\s,;]{1,2}\s+){6,}[^\s,;]{1,2}(?=\s|$)")
+
 # "(OR)" / "OR" / "— OR —" on its own line: internal choice between alternatives of one question
 OR_LINE = re.compile(r"^\s*[(\[\-–—]*\s*or\s*[)\]\-–—]*\s*$", re.I)
 # a lettered question part: "(a) A rod subjected to …" / "b) Derive …" (lower case: "(A)" is an option label)
@@ -198,6 +214,10 @@ class _QBuild:
     parts: list["_PartBuild"] = field(default_factory=list)
     pages: set = field(default_factory=set)  # pages on which the question (before any part) has text
     or_pending: bool = False  # an "(OR)" was read; the next block opens the alternative
+    vi_lines: Optional[list[str]] = None  # collecting the version printed for visually impaired students
+    vi_texts: list[str] = field(default_factory=list)
+    text_mode: bool = False  # nested choices the part model cannot hold: keep the lettered items as printed text
+    math_pages: set = field(default_factory=set)  # pages where the question has equation-editor content (PDF)
 
 
 @dataclass
@@ -232,6 +252,9 @@ class Segmenter:
         self.title_from_kind = False  # the provisional title is a paper-kind line ("PRACTICE ASSESSMENT")
         self.outcome_open = False  # the previous header block was a course-outcome row (its text may wrap)
         self.columns: set[str] = set()  # table column headers printed in the current section ("co", "rbt", "level", "marks")
+        self.group_stem: list[str] = []  # a grid row shared by the next questions (assertion–reason instructions)
+        self.group_options: list[tuple[str, str]] = []
+        self.group_open = False
         self.next: Optional[Block] = None  # look-ahead
         self.cmap: list[dict] = []
         self.counts: dict[str, int] = {}
@@ -269,12 +292,59 @@ class Segmenter:
         was_title = self.title_block
         self.title_block = False
 
+        # ---- the version of a question printed for visually impaired candidates: teacher reference, never a question
+        if self.cur is not None and self.cur.vi_lines is not None:
+            ends = (b.style in ("qnum", "group_instruction") or (b.kind == "heading" and SECTION_HEADING.match(plain))
+                    or self._is_teacher_heading(b, plain) or self._question_start(b) is not None)
+            if not ends:
+                self.cur.vi_lines.append(_table_html(b) if b.kind == "table" else b.text)
+                self._mark(b, "visually_impaired_alternative")
+                return
+            self._end_vi(self.cur)
+        if self.cur is not None and b.kind != "table" and VISUALLY_IMPAIRED.match(plain) and self.mode != "answer_key":
+            self.cur.vi_lines = []
+            self._mark(b, "visually_impaired_alternative")
+            return
+
+        # ---- a grid row shared by the questions that follow it ("The following two questions consist of …
+        # A. Both A and R are true …"): instructions and the common options of those questions
+        if b.style == "group_instruction" and self.mode != "answer_key":
+            self._close_question()
+            if not self.group_open:
+                self.group_stem, self.group_options = [], []
+            self.group_open = True
+            om = OPT_START.match(plain)
+            if om and (self.group_options or len(om.group(4)) > 3):
+                self.group_options.append(((om.group(1) or om.group(2) or om.group(3)).upper(),
+                                           _strip_prefix_rich(b.text, plain[: len(plain) - len(om.group(4))])))
+            elif self.group_options and not om:
+                lab, txt = self.group_options[-1]
+                self.group_options[-1] = (lab, f"{txt} {b.text}")
+            else:
+                self.group_stem.append(b.text)
+            self._mark(b, "group_instruction")
+            return
+        self.group_open = False
+
         # ---- "(OR)": an internal choice inside a question, never a section heading -------
         if OR_LINE.match(plain) and self.mode != "answer_key":
             self._mark(b, "alternative_separator")
-            if self.cur is not None:
-                self.cur.or_pending = True
-                self.cur.q.part_mode = "alternatives"
+            qb = self.cur
+            if qb is not None:
+                if not qb.text_mode and qb.q.options and not qb.parts and not qb.q.assertion:
+                    if len(qb.q.options) == 1:
+                        # "A. … OR B. …": two lettered alternatives (upper-case letters, as in CBSE papers)
+                        self._options_to_parts(qb, "alternatives")
+                    else:
+                        # "A. … B. … C. … OR D. …": a choice inside the sub-parts, which one part list cannot express
+                        self._to_text_mode(qb, "nested_choice", "This question has an internal choice between some of its "
+                                           "sub-parts (for example “C or D”). The sub-parts are kept as printed text; check "
+                                           "the student paper and the marks.")
+                if qb.text_mode:
+                    qb.text_parts.append("<br><b>OR</b>")
+                    return
+                qb.or_pending = True
+                qb.q.part_mode = "alternatives"
             return
 
         # ---- printed column headers ("CO RBT" / "LEVEL" / "Marks CO RBT"): layout, not content ----
@@ -554,7 +624,10 @@ class Segmenter:
             self.outcome_open = True
             self._mark(b, "course_outcome")
             return True
-        if was_outcome and b.kind != "heading" and plain[:1].islower() and len(plain) <= 120 and r.metadata.header_lines:
+        # a wrapped outcome row continues in lower case ("problems."), or after a row cut mid-sentence ("… in the field of" / "Engineering.")
+        if was_outcome and b.kind != "heading" and len(plain) <= 120 and r.metadata.header_lines and (
+                plain[:1].islower() or (not r.metadata.header_lines[-1].rstrip().endswith((".", "?", "!", ")", ":"))
+                                        and len(plain) <= 60 and not INSTRUCTION_TEXT.match(plain) and not META_PATTERNS["duration"].search(plain))):
             r.metadata.header_lines[-1] = f"{r.metadata.header_lines[-1]} {plain}"[:300]
             self.outcome_open = True
             self._mark(b, "course_outcome")
@@ -745,6 +818,8 @@ class Segmenter:
 
     # ====================================================== questions ==
     def _question_start(self, b: Block) -> Optional[tuple[str, str]]:
+        if b.style == "qnum":  # the number cell of a question grid (PDF)
+            return b.plain.strip().rstrip(".)"), ""
         if b.kind == "list_item" and b.ordered and b.list_label.isdigit() and b.level == 0:
             # numbered list items are questions unless we are clearly inside an option list
             if self.cur is not None and self._looks_like_option_list_item(b):
@@ -791,6 +866,9 @@ class Segmenter:
             q.passage_id = self.passage.id
             self.passage_open = False
         qb = _QBuild(q=q)
+        if b.marks is not None:  # the marks column of a question grid
+            q.marks = b.marks
+            q.metadata["marks_source"] = "marks column"
         if self.last_number is not None and n != self.last_number + 1:
             if n == 1:
                 qb.issues.append(("numbering_restart", "info", "Question numbering restarted at 1 without a new section heading."))
@@ -878,6 +956,11 @@ class Segmenter:
         m = PART_MARKS_TAIL.search(rich)
         if m and to_plain(rich[: m.start()]).strip():
             part.marks = float(m.group(1))
+            nums = re.findall(r"\d+(?:\.\d+)?", to_plain(rich[m.start():]))
+            if len(nums) == 3 and self.columns & {"co", "rbt", "level", "bt", "bl"}:
+                # "(14) 2 3": marks, course outcome and RBT level columns
+                qb.q.metadata.setdefault("course_outcome", f"CO{nums[1]}")
+                qb.q.metadata.setdefault("rbt_level", nums[2])
             rich = rich[: m.start()].rstrip()
         pb = _PartBuild(part=part)
         if rich and to_plain(rich).strip():
@@ -916,9 +999,53 @@ class Segmenter:
         nxt = self._next_part_label(qb)
         self._start_part(qb, label or nxt, rich, b, inferred=label is None)
 
+    def _options_to_parts(self, qb: _QBuild, mode: str) -> None:
+        """Lettered items read as options were sub-questions ("A. State Snell's law. B. Define …"): make them parts."""
+        for o in qb.q.options:
+            part = QuestionPart(label=o.label, source=qb.q.source.model_copy())
+            txt = o.text
+            m = PART_MARKS_TAIL.search(txt)  # "… experiment one? (1)"
+            if m and to_plain(txt[: m.start()]).strip():
+                part.marks = float(m.group(1))
+                txt = txt[: m.start()].rstrip()
+            qb.parts.append(_PartBuild(part=part, text_parts=[txt] if to_plain(txt).strip() else [], pages=set(qb.pages)))
+            qb.q.parts.append(part)
+        qb.q.options = []
+        qb.marked_options, qb.emphasised_options = [], []
+        qb.opt_open = False
+        qb.q.part_mode = mode  # type: ignore[assignment]
+        qb.q.metadata["parts_from_lettered_items"] = True
+        qb.q.metadata.pop("option_labels_inferred", None)
+
+    def _to_text_mode(self, qb: _QBuild, code: str, message: str) -> None:
+        """Keep lettered items (and what follows) as printed text, flagged for the teacher."""
+        for o in qb.q.options:
+            qb.text_parts.append(f"<br>{o.label}. {o.text}".rstrip())
+        qb.q.options = []
+        qb.marked_options, qb.emphasised_options = [], []
+        qb.opt_open = False
+        qb.text_mode = True
+        qb.issues.append((code, "warning", message))
+
+    @staticmethod
+    def _end_vi(qb: _QBuild) -> None:
+        if qb.vi_lines:
+            qb.vi_texts.append(" <br>".join(x for x in qb.vi_lines if x))
+        qb.vi_lines = None
+
     def _consume_part_text(self, qb: _QBuild, b: Block, plain: str) -> None:
         pm = PART_START.match(plain)
         label = (pm.group(1) or pm.group(2)) if pm else None
+        lm = LETTER_LABEL.match(plain) if qb.q.metadata.get("parts_from_lettered_items") and not pm else None
+        if lm and (lm.group(1) or lm.group(2)).lower() == self._next_part_label(qb):
+            # "B. How is the information …" after "A. … OR": the next lettered alternative, label kept as printed
+            lab = lm.group(1) or lm.group(2)
+            body = _strip_prefix_rich(b.text, plain[: len(plain) - len(lm.group(3))]) if lm.group(3) else ""
+            if qb.or_pending:
+                self._open_alternative(qb, lab, body, b)
+            else:
+                self._start_part(qb, lab, body, b)
+            return
         if pm and label == self._next_part_label(qb):
             body = _strip_part_label(b.text, label)
             if qb.or_pending:
@@ -931,12 +1058,27 @@ class Segmenter:
             self._open_alternative(qb, None, b.text, b)
             return
         self._mark(b, "question_text")
-        qb.parts[-1].text_parts.append(b.text)
+        pb = qb.parts[-1]
+        rich = b.text
+        tail = PART_MARKS_TAIL.search(rich)
+        if (tail and pb.part.marks is not None and to_plain(rich[: tail.start()]).strip()
+                and self.columns & {"co", "rbt", "level", "marks", "bt", "bl"}):
+            # "(ii) Realize the following system …   (7)   2   3": a sub-division of the part with its own marks (7 + 7)
+            sub = float(tail.group(1))
+            br = qb.q.metadata.setdefault("part_marks_breakdown", {})
+            br[pb.part.label] = f"{br.get(pb.part.label, f'{pb.part.marks:g}')} + {sub:g}"
+            pb.part.marks += sub
+            rich = rich[: tail.start()].rstrip()
+        pt = pb.text_parts
+        sub_item = SUBITEM_START.match(plain) and (qb.q.metadata.get("parts_from_lettered_items") or re.match(r"\s*\(\s*[ivx]{1,4}\s*\)", plain))
+        pt.append(("<br>" + rich) if pt and sub_item else rich)
 
     def _consume_in_question(self, b: Block, plain: str) -> None:
         qb = self.cur
         assert qb is not None
         self._track_ocr(b)
+        if b.style == "math":
+            qb.math_pages.add(b.page or 0)
         self._consume_in_question_body(qb, b, plain)
         # remember on which pages the current question / part has text (used to judge image positions)
         if b.page is not None and self.cur is qb:
@@ -1006,6 +1148,21 @@ class Segmenter:
             qb.text_parts.append(b.text)
             self._mark(b, "question_text")
             return
+        if not qb.text_mode and CHOICE_LINE.match(plain) and qb.q.options:
+            # "Attempt either sub-part C or D." after sub-parts A and B: a choice inside the sub-parts
+            self._to_text_mode(qb, "nested_choice", "This question has an internal choice between some of its sub-parts "
+                               "(for example “C or D”). The sub-parts are kept as printed text; check the student paper and the marks.")
+        if qb.text_mode:
+            qb.text_parts.append(("<br>" if SUBITEM_START.match(plain) or CHOICE_LINE.match(plain) else " ") + b.text)
+            self._mark(b, "question_text")
+            return
+        lone = LONE_OPTION_LABEL.match(plain)
+        prev_text = to_plain(" ".join(qb.text_parts)).rstrip()
+        if lone and qb.q.match is None and (qb.q.options or not prev_text or prev_text[-1] in "?:.)" or not prev_text[-1].isalnum()):
+            # "A." printed alone: its content follows (sub-items, or a picture)
+            self._add_option(lone.group(1) or lone.group(2), "", b)
+            self._mark(b, "option")
+            return
         self._mark(b, "option" if OPT_START.match(plain) or b.kind == "list_item" else "question_text")
 
         # task list items: "- [x] option" / "- [ ] option"
@@ -1064,8 +1221,9 @@ class Segmenter:
         elif qb.in_reason:
             qb.q.reason += " " + b.text
         elif qb.opt_open and qb.q.options and self.fmt == "pdf":
-            # wrapped option line in a PDF
-            qb.q.options[-1].text += " " + b.text
+            # wrapped option line in a PDF (a sub-item "I. …" / "(i) …" of a lettered item keeps its own line)
+            sep = "<br>" if SUBITEM_START.match(plain) and qb.q.options[-1].text else " "
+            qb.q.options[-1].text = (qb.q.options[-1].text + sep + b.text).strip() if qb.q.options[-1].text else b.text
         elif qb.q.options and self.fmt != "pdf":
             # text after options: keep it, but flag it for review rather than guessing
             qb.text_parts.append(b.text)
@@ -1271,6 +1429,10 @@ class Segmenter:
             return
         if self.cur is not None:
             qb = self.cur
+            if qb.opt_open and qb.q.options and not to_plain(qb.q.options[-1].text).strip() and not a.caption:
+                # "A." printed beside a picture: the picture is that option (labelled from the source, in order)
+                a.caption = f"Option {qb.q.options[-1].label}"
+                qb.q.metadata["picture_options"] = True
             part = qb.parts[-1].part if qb.parts else None
             pages = qb.parts[-1].pages if qb.parts else qb.pages
             kind = "between_parts" if qb.or_pending else "inside"
@@ -1286,11 +1448,29 @@ class Segmenter:
             return
         qb = self.cur
         self.cur = None
+        self._end_vi(qb)
+        q0 = qb.q
+        # shared assertion–reason options printed once above a group of questions
+        if self.group_options or self.group_stem:
+            if q0.assertion and not q0.options and self.group_options:
+                if self.group_stem:
+                    qb.text_parts.insert(0, " ".join(self.group_stem))
+                    self.group_stem = []
+                for lab, txt in self.group_options:
+                    q0.options.append(Option(label=lab, text=txt.strip()))
+                q0.metadata["options_source"] = "shared instructions above the question group"
+            elif not q0.assertion:
+                if self.group_stem:  # shared text that is not for a group of assertion–reason questions: keep it here
+                    qb.text_parts.insert(0, " ".join(self.group_stem))
+                self.group_stem, self.group_options = [], []
+        if not qb.parts and not qb.text_mode and len(q0.options) >= 2 and self._options_are_subparts(qb):
+            self._options_to_parts(qb, "all")
         text = " ".join(p for p in qb.text_parts if p).strip()
         text = re.sub(r"(<br>\s*){3,}", "<br><br>", text)
         if self.fmt == "pdf":
             # a word hyphenated at a line end: "current- carrying" -> "current-carrying"
             text = re.sub(r"(?<=[A-Za-z])-((?:\s*</?\w+>)*)\s+(?=(?:<\w+>)*[a-z])", r"-\1", text)
+            text = re.sub(r"(?<=[A-Z]{2})-\s+(?=[A-Z]{2,}\b)", "-", text)  # an acronym split at a line end: "DIT- FFT"
             qb.q.assertion = re.sub(r"(?<=[A-Za-z])- (?=[a-z])", "-", qb.q.assertion)
             qb.q.reason = re.sub(r"(?<=[A-Za-z])- (?=[a-z])", "-", qb.q.reason)
         # "[2 marks | Select all that apply]" at the start or end of the question (or of the reason line)
@@ -1325,7 +1505,42 @@ class Segmenter:
             o.text = sanitize(o.text)
         if qb.ocr_conf:
             qb.q.metadata["ocr_confidence"] = round(min(qb.ocr_conf), 3)
+        if qb.vi_texts:
+            vi = sanitize("<br><br>".join(qb.vi_texts))
+            qb.q.metadata["visually_impaired_alternative"] = vi
+            self.res.teacher_material.append(TeacherMaterial(
+                kind="teacher_note", title=f"Question {qb.q.number}: version for visually impaired students", text=vi,
+                locator=qb.q.source.locator))
+            qb.issues.append(("visually_impaired_version", "info", "The paper prints a replacement version of this question for "
+                                                                   "visually impaired students. It is kept as teacher reference, "
+                                                                   "not imported as a separate question."))
+        if self.fmt == "pdf":
+            texts = [qb.q.text, qb.q.assertion, qb.q.reason] + [p.text for p in qb.q.parts] + [o.text for o in qb.q.options]
+            # each text on its own: short options side by side ("6 J", "12 J", "24 J") are not a broken equation
+            if any(GARBLED_MATH.search(to_plain(re.sub(r"<table.*?</table>", " ", t, flags=re.S))) for t in texts if t):
+                qb.issues.append(("equation_unreadable", "warning", "An equation in this question did not come through the PDF text "
+                                  f"layer cleanly (stacked fractions, exponents or equation-editor symbols). Compare it with page "
+                                  f"{qb.q.source.page or '?'} of the source and correct it in the editor."))
+            elif qb.math_pages:
+                pages = ", ".join(str(p) for p in sorted(qb.math_pages) if p)
+                qb.issues.append(("equation_check", "warning", "This question contains equations set with an equation editor "
+                                  f"(page {pages or '?'}). Their symbols were read from the PDF, but fractions, bars and stacked "
+                                  "layouts may be flattened; check them against the source."))
         self.built.append(qb)
+
+    def _options_are_subparts(self, qb: _QBuild) -> bool:
+        """Lettered items that are sub-questions, not answer options: no stem before them, items that are themselves
+        questions, or a marks column giving the question more than one mark."""
+        if qb.q.assertion or qb.q.reason or qb.q.match is not None or qb.marked_options:
+            return False
+        plains = [to_plain(o.text).strip() for o in qb.q.options]
+        if not all(plains):
+            return False
+        if not to_plain(" ".join(qb.text_parts)).strip():
+            return True
+        if sum(p.endswith("?") for p in plains) * 2 > len(plains):
+            return True
+        return qb.q.metadata.get("marks_source") == "marks column" and qb.q.marks >= 2
 
     def _close_parts(self, qb: _QBuild) -> None:
         q = qb.q
@@ -1334,6 +1549,7 @@ class Segmenter:
             t = re.sub(r"(<br>\s*){3,}", "<br><br>", t)
             if self.fmt == "pdf":
                 t = re.sub(r"(?<=[A-Za-z])-((?:\s*</?\w+>)*)\s+(?=(?:<\w+>)*[a-z])", r"-\1", t)
+                t = re.sub(r"(?<=[A-Z]{2})-\s+(?=[A-Z]{2,}\b)", "-", t)
             pb.part.text = sanitize(t)
             if not to_plain(pb.part.text).strip():
                 qb.issues.append(("empty_part", "warning", f"Part ({pb.part.label}) has no text."))

@@ -41,11 +41,13 @@ from .assets import AssetStore
 from .blocks import Block
 from .segmenter import ANSWER_KEY_HEADING, SECTION_HEADING, SECTION_TYPE_HINTS, segment
 
-DECORATION = re.compile(r"^[\s*~=#]{5,}$")  # "**********" end-of-paper rules
+DECORATION = re.compile(r"^[\s*~=#]{5,}$|^\s*(?:[-–]\s+){4,}[-–]\s*$")  # "**********" end-of-paper rules, "- - - - -" separators
 # a running header that carries a value: "Q. Code:828841", "Paper code: 4521" (kept once, as paper metadata)
 KEYED_HEADER = re.compile(r"^\s*[A-Za-z][A-Za-z. ]{1,24}?code\s*[:：]\s*[A-Za-z0-9/\-]{2,20}\s*$", re.I)
 PREVIEW_ZOOM = 1.4  # source-page previews for checking image associations (~100 dpi)
 
+MATH_FONT = re.compile(r"opensymbol|symbol|math|mt\s*extra|euclid|stix|cmsy|cmmi|cmex|mathtype", re.I)
+MATH_CHARS = re.compile(r"[=<>≤≥±∑∫√∞∨¿∂∆πωθλμσ+−×÷|()\[\]{}^]")
 PAGE_NO = re.compile(r"^\s*(?:page\s*)?\d{1,4}(?:\s*(?:of|/)\s*\d{1,4})?\s*$|^\s*[-–]\s*\d{1,4}\s*[-–]\s*$", re.I)
 
 MAX_PAGES = int(os.environ.get("EXAMFORGE_MAX_PDF_PAGES") or "80")
@@ -96,9 +98,10 @@ class Item:
     conf: Optional[float] = None
     block: Optional[Block] = None
     parts: list = field(default_factory=list)
+    style: str = ""  # "group_instruction": text of a row that spans a question grid
 
 
-def _span_rich(span: dict, line_size: float, baseline: float) -> str:
+def _span_rich(span: dict, line_size: float, baseline: float, main_box=None) -> str:
     t = escape(span["text"])
     if not t.strip():
         return t
@@ -112,6 +115,13 @@ def _span_rich(span: dict, line_size: float, baseline: float) -> str:
             return f"<sub>{t}</sub>"
         if oy < baseline - size * 0.15:
             return f"<sup>{t}</sup>"
+        if main_box is not None and "bbox" in span:
+            # equation editors often keep one baseline origin and move the glyph box instead ("W₁₆")
+            y0, y1 = span["bbox"][1], span["bbox"][3]
+            if y1 > main_box[3] + line_size * 0.1 and y0 > main_box[1]:
+                return f"<sub>{t}</sub>"
+            if y0 < main_box[1] - line_size * 0.1 and y1 < main_box[3]:
+                return f"<sup>{t}</sup>"
     if flags & 2:
         t = f"<i>{t}</i>"
     if flags & 16 or "bold" in span.get("font", "").lower():
@@ -156,6 +166,27 @@ def _cell_text(page, rect) -> str:
     return "\n".join(lines).strip()
 
 
+def _join_cell_lines(text: str) -> str:
+    """Join the visual lines of one table cell.
+
+    A narrow column wraps a value that is one token in the source: "20" / "0" is 200, "60-" / "70" is 60-70 and
+    "Mathematic" / "s" is "Mathematics". Those wraps are joined without a space; ordinary wrapped words
+    ("Dividend yield" / "(percent)") keep one."""
+    out = ""
+    for ln in (x.strip() for x in (text or "").split("\n")):
+        if not ln:
+            continue
+        if not out:
+            out = ln
+        elif (re.search(r"\d$", out) and re.fullmatch(r"\d{1,3}", ln) and re.search(r"(?:^|\s)\d{1,3}$", out)) \
+                or re.search(r"[A-Za-z0-9][-–]$", out) and re.match(r"[A-Za-z0-9]", ln) \
+                or re.search(r"[a-z]$", out) and re.fullmatch(r"[a-z]{1,2}", ln):
+            out += ln
+        else:
+            out += " " + ln
+    return out
+
+
 def _table_rows(page, t) -> list[list[str]]:
     """Cell text read from the page's text layer by cell rectangle.
 
@@ -180,6 +211,134 @@ def _table_rows(page, t) -> list[list[str]]:
         return fallback
 
 
+# ---- question grids: papers that set every question in a bordered table (No. | question | marks) ----
+QNUM_CELL = re.compile(r"^\s*(?:Q\.?\s*)?(\d{1,3})\s*[.)]?\s*$")
+MARKS_CELL = re.compile(r"^\s*[(\[]?\s*(\d{1,2}(?:\.\d)?)\s*[)\]]?\s*$")
+
+
+def _col_edges(t) -> Optional[list[float]]:
+    for row in t.rows:
+        if row.cells and all(c is not None for c in row.cells):
+            return [c[0] for c in row.cells] + [row.cells[-1][2]]
+    return None
+
+
+def _grid_hits(rows: list[list[str]]) -> int:
+    """Rows that read "question number | question text (| marks)"."""
+    hits = 0
+    for r in rows:
+        if len(r) < 3:  # "number | answer" is an answer key, not a question grid
+            continue
+        body = " ".join(c for c in r[1:-1] if c)
+        # a marks column: "1 | Electric potential … | a | Coulomb (C)" is a match table
+        marks_ok = not (r[-1] or "").strip() or MARKS_CELL.match(r[-1])
+        if QNUM_CELL.match(r[0] or "") and len(body) >= 30 and marks_ok:
+            hits += 1
+    return hits
+
+
+def _is_question_grid(t, rows: list[list[str]], prev_edges: Optional[list[float]]) -> bool:
+    if max((len(r) for r in rows), default=0) < 3:
+        return False
+    if rows and any(c and len(c) <= 40 and re.search(r"\b(?:answers?|solutions?|key|expected response)\b", c, re.I)
+                    for c in rows[0]):
+        return False  # an answer-key table: a short "Answer" column header
+    if _grid_hits(rows) >= 1:
+        return True
+    # a page holding only the continuation of a question set in the same grid as the previous page
+    edges = _col_edges(t)
+    if prev_edges and edges and len(edges) == len(prev_edges) and all(abs(a - b) < 4 for a, b in zip(edges, prev_edges)):
+        return all(not (r[0] or "").strip() or QNUM_CELL.match(r[0]) for r in rows if len(r) > 1) \
+            and sum(len(" ".join(c for c in r[1:] if c)) for r in rows) >= 30
+    return False
+
+
+def _is_text_fragment(rows: list[list[str]]) -> bool:
+    """A "table" the line finder carved out of a question grid's own ruling: long sentences with mostly empty
+    cells beside them. Real data tables have short, mostly filled cells."""
+    cells = [c for r in rows for c in r]
+    if not cells:
+        return False
+    blank = lambda c: not (c or "").strip() or bool(DECORATION.match(c or ""))  # noqa: E731
+    empty = sum(1 for c in cells if blank(c))
+    longest = max(len((c or "").replace("\n", " ")) for c in cells)
+    ncols = max(len(r) for r in rows)
+    empty_col = any(all(blank(r[j]) if j < len(r) else True for r in rows) for j in range(ncols))
+    return (longest > 50 and empty >= 0.25 * len(cells)) or empty_col
+
+
+def _inside(i: Item, r) -> bool:
+    cy = (i.y0 + i.y1) / 2
+    return i.x0 >= r[0] - 2 and i.x1 <= r[2] + 2 and r[1] - 1 <= cy <= r[3] + 1
+
+
+def _apply_question_grid(t, items: list[Item], pno: int, edges_hint: Optional[list[float]] = None) -> list[Item]:
+    """Read a question grid as text instead of as a data table.
+
+    The number cell becomes a question-start marker (with the marks cell's value), the question cell's lines
+    and images stay in reading order, and a row that spans the grid (shared instructions such as the
+    assertion–reason options) is tagged so the segmenter does not glue it onto the previous question."""
+    W = t.bbox[2] - t.bbox[0]
+    for row in t.rows:
+        cells = list(row.cells or [])
+        real = [c for c in cells if c is not None]
+        if not real:
+            continue
+        rb = row.bbox
+        if (cells[0] is not None and cells[0][2] - cells[0][0] > 0.6 * W) or (len(real) == 1 and real[0][2] - real[0][0] > 0.6 * W):
+            spanning = sorted((i for i in items if i.kind == "line" and _inside(i, rb)), key=lambda i: (i.y0, i.x0))
+            if spanning and not SECTION_HEADING.match(spanning[0].plain.strip()):
+                for i in spanning:
+                    i.style = "group_instruction"
+    # number and marks columns, by the grid's column edges (the finder does not always split every row)
+    edges = _col_edges(t) or edges_hint
+    if not edges or len(edges) < 3:
+        return items
+    tx0, ty0, tx1, ty1 = t.bbox
+    in_band = lambda i: i.kind == "line" and i.style != "group_instruction" and ty0 - 1 <= (i.y0 + i.y1) / 2 <= ty1 + 1  # noqa: E731
+    # justified text can put the number, the first line of the question and the marks in one text-layer line:
+    # "10 A. Due to narrowing … small 2" -> "10" | "A. Due to narrowing … small" | "2"
+    split: list[Item] = []
+    for i in items:
+        if not (in_band(i) and edges[0] - 2 <= i.x0 <= edges[1] and i.x1 > edges[1] + 4):
+            continue
+        m = re.match(r"^\s*(\d{1,3})\s+(\S.*)$", i.plain)
+        if not m:
+            continue
+        num = Item(i.x0, i.y0, min(i.x1, edges[1]), i.y1, rich=m.group(1), plain=m.group(1), size=i.size)
+        split.append(num)
+        i.plain = m.group(2)
+        i.rich = re.sub(r"^((?:\s|<[^>]+>)*)\d{1,3}\s+", r"\1", i.rich, count=1)
+        i.x0 = edges[1]
+        mt = re.search(r"\s(\d{1,2}(?:\.\d)?)\s*$", i.plain)
+        if mt and len(edges) >= 4 and i.x1 > edges[-2]:
+            split.append(Item(edges[-2], i.y0, i.x1, i.y1, rich=mt.group(1), plain=mt.group(1), size=i.size))
+            i.plain = i.plain[: mt.start()].rstrip()
+            i.rich = re.sub(r"\s+\d{1,2}(?:\.\d)?((?:\s|<[^>]+>)*)$", r"\1", i.rich, count=1)
+            i.x1 = edges[-2]
+    items = items + split
+    nums = sorted((i for i in items if in_band(i) and i.x0 >= edges[0] - 2 and i.x1 <= edges[1] + 2 and QNUM_CELL.match(i.plain)),
+                  key=lambda i: i.y0)
+    marks_col = [i for i in items if len(edges) >= 4 and in_band(i) and i.x0 >= edges[-2] - 2 and i.x1 <= edges[-1] + 2
+                 and MARKS_CELL.match(i.plain)]
+    used: set[int] = set()
+    row_tops = sorted(r.bbox[1] for r in t.rows if r.bbox)
+    for k, num in enumerate(nums):
+        nxt_y = nums[k + 1].y0 if k + 1 < len(nums) else ty1 + 1
+        mk = next((i for i in sorted(marks_col, key=lambda i: i.y0) if id(i) not in used and num.y0 - 6 <= (i.y0 + i.y1) / 2 < nxt_y - 1), None)
+        marks = float(MARKS_CELL.match(mk.plain).group(1)) if mk else None
+        if mk:
+            used.add(id(mk))
+        items = [i for i in items if i is not num and i is not mk]
+        n = QNUM_CELL.match(num.plain).group(1)
+        blk = Block(kind="para", text=f"{n}.", plain=f"{n}.", page=pno, locator=f"page {pno}", style="qnum", marks=marks)
+        # the number may be centred against a multi-line question: start the question at its row's top edge
+        tops = [y for y in row_tops if y <= num.y0 + 1 and num.y0 - y <= 1.6 * max(num.size, 8) + 4]
+        y0 = min(num.y0 - 2.5, max(tops) + 0.05) if tops else num.y0 - 2.5
+        items.append(Item(num.x0, y0, num.x1, y0 + 1, kind="qnum", block=blk))
+    return items
+
+
 def _page_lines(page) -> list[Item]:
     d = page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)
     items: list[Item] = []
@@ -195,14 +354,22 @@ def _page_lines(page) -> list[Item]:
             # dominant baseline = origin y of the largest span
             big = max(spans, key=lambda s: s["size"])
             baseline = big.get("origin", (0, ln["bbox"][3]))[1]
-            rich = "".join(_span_rich(s, line_size, baseline) for s in spans)
+            parts_rich, ref_box = [], big.get("bbox")
+            for s in spans:
+                parts_rich.append(_span_rich(s, line_size, baseline, ref_box))
+                if s["text"].strip() and s.get("size", line_size) >= line_size * 0.82 and "bbox" in s:
+                    ref_box = s["bbox"]  # a script is judged against the full-size glyph it follows ("W" in W₁₆)
+            rich = "".join(parts_rich)
             plain = "".join(s["text"] for s in spans)
             if not plain.strip():
                 continue
             bold_chars = sum(len(s["text"].strip()) for s in spans if s.get("flags", 0) & 16 or "bold" in s.get("font", "").lower())
             total = sum(len(s["text"].strip()) for s in spans)
             x0, y0, x1, y1 = ln["bbox"]
-            items.append(Item(x0, y0, x1, y1, rich=rich, plain=plain, size=line_size, bold=total > 0 and bold_chars >= total * 0.9))
+            # equation-editor glyphs (OpenSymbol, Symbol, Cambria Math, MT Extra …): the formula's layout may not survive
+            math = any(MATH_FONT.search(s.get("font", "")) and MATH_CHARS.search(s["text"]) for s in spans)
+            items.append(Item(x0, y0, x1, y1, rich=rich, plain=plain, size=line_size, bold=total > 0 and bold_chars >= total * 0.9,
+                              style="math" if math else ""))
     return items
 
 
@@ -224,10 +391,46 @@ def _merge_rows(items: list[Item]) -> list[Item]:
     for g in rows:
         g.sort(key=lambda i: i.x0)
         confs = [i.conf for i in g if i.conf is not None]
+        rich, plain = _join_row(g)
+        styles = {i.style for i in g}
+        style = "group_instruction" if styles == {"group_instruction"} else "math" if "math" in styles else ""
         merged.append(Item(min(i.x0 for i in g), min(i.y0 for i in g), max(i.x1 for i in g), max(i.y1 for i in g),
-                           rich="   ".join(i.rich.strip() for i in g), plain="   ".join(i.plain.strip() for i in g),
-                           size=max(i.size for i in g), bold=all(i.bold for i in g), conf=min(confs) if confs else None))
+                           rich=rich, plain=plain, size=max(i.size for i in g), bold=all(i.bold for i in g),
+                           conf=min(confs) if confs else None, style=style))
     return merged
+
+
+def _join_row(g: list[Item]) -> tuple[str, str]:
+    """Join the fragments of one visual row.
+
+    Fragments that touch belong to the same word ("Ma" + "rks)" of an underlined heading). A smaller fragment
+    set above or below the row's main text is a superscript / subscript that the text layer stored as its own
+    line (W<sub>16</sub><sup>4</sup> in "Compute W₁₆⁴"); it is marked as such and joined without a gap."""
+    if len(g) == 1:
+        return g[0].rich.strip(), g[0].plain.strip()
+    main = max(g, key=lambda i: (i.size, len(i.plain)))
+    rich, plain, prev = "", "", None
+    for it in g:
+        r, p = it.rich.strip(), it.plain.strip()
+        script = None
+        if it.conf is None and it is not main and it.size < main.size * 0.82 and len(p) <= 4 and "<su" not in r:
+            cy, mcy = (it.y0 + it.y1) / 2, (main.y0 + main.y1) / 2
+            if (it.y0 < main.y0 - main.size * 0.1 and it.y1 < main.y1) or cy < mcy - main.size * 0.15:
+                script = "sup"
+            elif (it.y1 > main.y1 + main.size * 0.1 and it.y0 > main.y0) or cy > mcy + main.size * 0.15:
+                script = "sub"
+        if script:
+            r = f"<{script}>{r}</{script}>"
+        if prev is not None:
+            gap = it.x0 - prev.x1
+            touching = gap < max(0.6, min(it.size, prev.size) * 0.12)
+            if not (touching or (script and gap < main.size * 0.5)):
+                rich += "   "
+                plain += "   "
+        rich += r
+        plain += p
+        prev = it
+    return rich, plain
 
 
 def _take_captions(items: list[Item]) -> list[Item]:
@@ -304,6 +507,22 @@ def _layout(items: list[Item], width: float) -> list[Item]:
     return out
 
 
+def _merge_split_tables(blocks: list[Block]) -> list[Block]:
+    """A table that ends one page and continues at the top of the next (same columns) is one table."""
+    out: list[Block] = []
+    for b in blocks:
+        prev = out[-1] if out else None
+        if (prev is not None and b.kind == "table" and prev.kind == "table" and prev.page is not None and b.page == prev.page + 1
+                and b.rows_plain and prev.rows_plain and len(b.rows_plain[0]) == len(prev.rows_plain[0])):
+            prev.rows = prev.rows + b.rows
+            prev.rows_plain = prev.rows_plain + b.rows_plain
+            prev.plain = " ".join(" ".join(r) for r in prev.rows_plain)
+            prev.locator = f"pages {prev.page}–{b.page} table"
+            continue
+        out.append(b)
+    return out
+
+
 def import_pdf(data: bytes, filename: str, assets: AssetStore, progress=None) -> ImportResult:
     try:
         doc = fitz.open(stream=data, filetype="pdf")
@@ -333,6 +552,8 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
     ocr_failed: list[int] = []
     ocr_skipped: list[int] = []
     tables_found = 0
+    grids_found = 0  # tables that are the paper's question layout (No. | question | marks), read as text
+    grid_edges: Optional[list[float]] = None
     residue = 0  # stray characters beside images dropped as part of the figure
     engine = None
 
@@ -389,12 +610,29 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
             # tables (line-based only; skipped on pages without ruling lines)
             try:
                 tabs = page.find_tables(**_FIND_TABLES_KW) if _has_rulings(page) else None
-                for t in (tabs.tables if tabs else []):
-                    rows = _table_rows(page, t)
-                    if len(rows) < 2 or max(len(r) for r in rows) < 2:
+                found = [(t, _table_rows(page, t)) for t in (tabs.tables if tabs else [])]
+                data_tables = []
+                for t, rows in found:
+                    if rows and _is_question_grid(t, rows, grid_edges):
+                        items = _apply_question_grid(t, items, pno + 1, grid_edges)
+                        grid_edges = _col_edges(t) or grid_edges
+                        grids_found += 1
+                    else:
+                        data_tables.append((t, rows))
+                for t, rows in data_tables:
+                    if not rows or max(len(r) for r in rows) < 2:
                         continue
+                    if grid_edges is not None and _is_text_fragment(rows):
+                        continue  # carved out of the question grid's lines: its text stays question text
                     x0, y0, x1, y1 = t.bbox
-                    rows_plain = [[(c or "").replace("\n", " ").strip() for c in r] for r in rows]
+                    if len(rows) < 2:
+                        # one ruled row at a page edge is usually a table split across pages ("Mathematics | 72 | 80 …")
+                        cells = [c.strip() for c in rows[0]]
+                        filled = [c for c in cells if c]
+                        if not (len(cells) >= 3 and len(filled) * 2 >= len(cells) and any(re.fullmatch(r"[\d.\-–]+", c) for c in filled)
+                                and (y1 > H * 0.75 or y0 < H * 0.25)):
+                            continue
+                    rows_plain = [[_join_cell_lines(c or "") for c in r] for r in rows]
                     blk = Block(kind="table", rows=[[escape(c) for c in r] for r in rows_plain], rows_plain=rows_plain,
                                 plain=" ".join(" ".join(r) for r in rows_plain), page=pno + 1, locator=f"page {pno + 1} table")
                     items = [i for i in items if not (i.x0 >= x0 - 2 and i.x1 <= x1 + 2 and i.y0 >= y0 - 2 and i.y1 <= y1 + 2)]
@@ -476,10 +714,11 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
                                               or any(pat.search(p) for pat, _ in SECTION_TYPE_HINTS)):
                 is_heading = True
             # bold numbered lines are questions, not headings
-            if re.match(r"^\s*(?:Q\.?\s*)?\d{1,3}\s*[.)]\s", p):
+            if re.match(r"^\s*(?:Q\.?\s*)?\d{1,3}\s*[.)]\s", p) or (it.style == "group_instruction" and not SECTION_HEADING.match(p)):
                 is_heading = False
             blocks.append(Block(kind="heading" if is_heading else "para", text=sanitize(it.rich), plain=to_plain(it.rich),
-                                page=pno, locator=f"page {pno}", ocr_confidence=it.conf, emphasis=it.bold))
+                                page=pno, locator=f"page {pno}", ocr_confidence=it.conf, emphasis=it.bold, style=it.style))
+    blocks = _merge_split_tables(blocks)
 
     page_count = doc.page_count
     doc.close()
@@ -509,5 +748,8 @@ def _import_open_pdf(doc, filename: str, assets: AssetStore, progress=None) -> I
         warnings.append(f"{residue} stray character(s) printed beside an image were treated as part of the figure, not question text.")
     if tables_found:
         warnings.append(f"{tables_found} table(s) detected in the PDF layout.")
+    if grids_found:
+        warnings.append(f"The questions are set in a bordered grid (number | question | marks) on {grids_found} page(s); "
+                        "it was read as question layout, not as data tables.")
     res.warnings = warnings + res.warnings
     return res

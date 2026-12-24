@@ -53,7 +53,12 @@ def validate_question(q: Question) -> Validation:
         if len(q.options) < 2:
             add("too_few_options", "error", "A multiple-choice question needs at least two options.")
         empties = [o.label for o in q.options if not to_plain(o.text) and not o.translations]
-        if empties:
+        pictured = {a.caption for a in all_assets if a.caption}
+        if empties and all(f"Option {lab}" in pictured for lab in empties):
+            # the source prints these options as pictures: each is shown with the question, captioned "Option A", …
+            add("picture_options", "warning", f"Option(s) {', '.join(empties)} are pictures, shown with the question and captioned "
+                                              "by option; check their order against the source.")
+        elif empties:
             add("empty_option", "error", f"Option(s) {', '.join(empties)} are empty.")
         texts = [to_plain(o.text).lower() for o in q.options if to_plain(o.text)]
         if len(texts) != len(set(texts)):
