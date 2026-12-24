@@ -218,6 +218,7 @@ class _QBuild:
     vi_texts: list[str] = field(default_factory=list)
     text_mode: bool = False  # nested choices the part model cannot hold: keep the lettered items as printed text
     math_pages: set = field(default_factory=set)  # pages where the question has equation-editor content (PDF)
+    symbol_lost_pages: set = field(default_factory=set)  # pages with a drawn math symbol (bar) that could not be placed
 
 
 @dataclass
@@ -882,6 +883,7 @@ class Segmenter:
         self.cur = qb
         self._mark(b, "question")
         self._track_ocr(b)
+        self._note_math(qb, b)
         if b.page is not None:
             qb.pages.add(b.page)
         # images met before this question started are *candidates* for it, never attached by order alone
@@ -1073,12 +1075,21 @@ class Segmenter:
         sub_item = SUBITEM_START.match(plain) and (qb.q.metadata.get("parts_from_lettered_items") or re.match(r"\s*\(\s*[ivx]{1,4}\s*\)", plain))
         pt.append(("<br>" + rich) if pt and sub_item else rich)
 
+    @staticmethod
+    def _note_math(qb: _QBuild, b: Block) -> None:
+        """Remember equation-editor content (PDF): it is checked by the teacher before the paper can be published."""
+        if b.style in ("math", "math_bar", "math_lost"):
+            qb.math_pages.add(b.page or 0)
+        if b.style == "math_bar":
+            qb.q.metadata["overbars_recovered"] = True
+        if b.style == "math_lost":
+            qb.symbol_lost_pages.add(b.page or 0)
+
     def _consume_in_question(self, b: Block, plain: str) -> None:
         qb = self.cur
         assert qb is not None
         self._track_ocr(b)
-        if b.style == "math":
-            qb.math_pages.add(b.page or 0)
+        self._note_math(qb, b)
         self._consume_in_question_body(qb, b, plain)
         # remember on which pages the current question / part has text (used to judge image positions)
         if b.page is not None and self.cur is qb:
@@ -1523,9 +1534,16 @@ class Segmenter:
                                   f"{qb.q.source.page or '?'} of the source and correct it in the editor."))
             elif qb.math_pages:
                 pages = ", ".join(str(p) for p in sorted(qb.math_pages) if p)
+                note = (" Overbars drawn above letters (for example X̄, R̄) were recovered from the page drawing; check they are on "
+                        "the right letters." if qb.q.metadata.get("overbars_recovered") else "")
                 qb.issues.append(("equation_check", "warning", "This question contains equations set with an equation editor "
                                   f"(page {pages or '?'}). Their symbols were read from the PDF, but fractions, bars and stacked "
-                                  "layouts may be flattened; check them against the source."))
+                                  "layouts may be flattened; check them against the source." + note))
+            if qb.symbol_lost_pages:
+                pages = ", ".join(str(p) for p in sorted(qb.symbol_lost_pages) if p)
+                qb.issues.append(("symbol_lost", "warning", f"A drawn mathematical symbol (such as a bar over a letter) on page "
+                                  f"{pages or '?'} could not be placed in the text, so a symbol is missing here. Add it in the "
+                                  "editor (for example X̄ for the mean)."))
         self.built.append(qb)
 
     def _options_are_subparts(self, qb: _QBuild) -> bool:

@@ -13,12 +13,70 @@ from .richtext import to_plain
 from .schema import OBJECTIVE_TYPES, AssetAssociation, Exam, Question, Validation, ValidationIssue
 
 
+# Extraction issues that mean the content itself may be wrong. Ticking "extraction warnings reviewed" does not clear
+# them: the teacher must record a decision for the question (metadata["content_review"]):
+#   {"status": "corrected"}  - the teacher fixed the content in the editor (re-checked: unreadable glyphs must be gone)
+#   {"status": "override"}   - the teacher explicitly publishes the content exactly as extracted
+CONTENT_REVIEW_CODES = {
+    "equation_unreadable": "unreadable equation",
+    "equation_check": "equation to check",
+    "symbol_lost": "missing symbol",
+}
+REVIEW_STATUSES = ("corrected", "override")
+
+
+def _question_texts(q: Question) -> list[str]:
+    return [q.text, q.assertion, q.reason, *[p.text for p in q.parts], *[o.text for o in q.options]]
+
+
+def still_garbled(q: Question) -> bool:
+    """The fallback glyphs of an unreadable equation (∨, ¿, runs of one-letter fragments) are still in the text."""
+    import re
+
+    from .importers.segmenter import GARBLED_MATH  # local import: the importers package imports this module's peers
+
+    return any(GARBLED_MATH.search(to_plain(re.sub(r"<table.*?</table>", " ", t or "", flags=re.S))) for t in _question_texts(q) if t)
+
+
+def content_review_issues(q: Question) -> list[ValidationIssue]:
+    """The review gate of one question, computed from its extraction issues and the teacher's recorded decision."""
+    codes = [i for i in q.metadata.get("extraction_issues", []) if i.get("code") in CONTENT_REVIEW_CODES]
+    if not codes:
+        return []
+    review = q.metadata.get("content_review") or {}
+    status = review.get("status") if isinstance(review, dict) else None
+    out: list[ValidationIssue] = []
+    for i in codes:
+        code, msg = i.get("code", ""), i.get("message", "")
+        if status == "override":
+            out.append(ValidationIssue(code=code, severity="info", message=f"{msg} — The teacher chose to publish this content "
+                                                                           "exactly as extracted (override)."))
+        elif status == "corrected" and code == "equation_unreadable" and still_garbled(q):
+            out.append(ValidationIssue(code=code, severity="warning", blocking=True, message=(
+                "Marked as corrected, but the text still contains unreadable equation symbols (such as ∨ or ¿). Correct the "
+                "equation, or choose “Publish as extracted” to override. The examination cannot be generated until then.")))
+        elif status == "corrected":
+            out.append(ValidationIssue(code=code, severity="info", message=f"{msg} — Checked and corrected by the teacher."))
+        else:
+            out.append(ValidationIssue(code=code, severity="warning", blocking=True, message=(
+                f"{msg} This question blocks generation: correct it and confirm “I have corrected this”, or choose "
+                "“Publish as extracted” to override.")))
+    return out
+
+
+def blocking_questions(exam: Exam, questions: Optional[list] = None) -> list[Question]:
+    """Questions whose content must be reviewed before a student paper may be generated (recomputed, never cached)."""
+    return [q for q in (questions if questions is not None else exam.questions)
+            if any(i.blocking for i in content_review_issues(q))]
+
+
 def validate_question(q: Question) -> Validation:
     issues: list[ValidationIssue] = []
     reviewed = bool(q.metadata.get("reviewed"))
+    issues.extend(content_review_issues(q))
     for i in q.metadata.get("extraction_issues", []):
-        if i.get("code") in ("figure_missing", "image_unassigned"):
-            continue  # recomputed live below / in validate_exam
+        if i.get("code") in ("figure_missing", "image_unassigned") or i.get("code") in CONTENT_REVIEW_CODES:
+            continue  # recomputed live below / in validate_exam; content-review codes are handled by the gate above
         sev = i.get("severity", "warning")
         if reviewed and sev != "error":
             sev = "info"
@@ -197,6 +255,7 @@ def exam_stats(exam: Exam) -> dict:
         "objective_questions": len(objective),
         "objective_with_key": sum(1 for q in objective if q.answer.status in ("extracted", "teacher_confirmed") and (q.answer.option_ids or q.answer.text or q.answer.pairs)),
         "validation": {k: val.get(k, 0) for k in ("ok", "needs_review", "error")},
+        "review_required": [q.number or str(i + 1) for i, q in enumerate(qs) if any(x.blocking for x in q.validation.issues)],
         "avg_confidence": round(sum(conf) / len(conf), 3) if conf else None,
         "low_confidence": sum(1 for c in conf if c < 0.7),
         "with_images": sum(1 for q in qs if q.assets or any(p.assets for p in q.parts)),

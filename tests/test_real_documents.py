@@ -30,7 +30,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 from app import generator, pipeline  # noqa: E402
 from app.richtext import to_plain  # noqa: E402
 from app.storage import load_exam  # noqa: E402
-from app.validation import exam_stats  # noqa: E402
+from app.validation import exam_stats, validate_exam  # noqa: E402
 
 _cache: dict = {}
 
@@ -79,6 +79,16 @@ def by_section(ex):
 
 def issue_codes(q):
     return {i.code for i in q.validation.issues}
+
+
+def reviewed(ex, decisions: dict):
+    """A copy of the exam with the teacher's content-review decisions recorded ({"12": "override", ...})."""
+    ex = ex.model_copy(deep=True)
+    for q in ex.questions:
+        if q.number in decisions:
+            q.metadata["content_review"] = {"status": decisions[q.number]}
+    validate_exam(ex)
+    return ex
 
 
 # ============================================================ Science-SQP (CBSE Class X, grid layout)
@@ -239,7 +249,9 @@ def test_om_parts_and_marks(om):
         assert q.part_mode == "alternatives" and [p.marks for p in q.parts] == [10, 10] and q.marks == 10
         assert q.metadata.get("course_outcome") == f"CO{n - 20}"
     assert exam_stats(om)["computed_total_marks"] == 100
-    paper = generator.generate(om)
+    # Q18's equation must be confirmed by the teacher first (review gate); then the full paper generates
+    ex = reviewed(om, {"18": "corrected"})
+    paper = generator.generate(ex)
     assert len(paper["questions"]) == 26 and paper["total_marks"] == 100
 
 

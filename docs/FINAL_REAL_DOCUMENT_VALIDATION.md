@@ -28,9 +28,58 @@ The PDFs are **not committed**. To reproduce this report, put them in `logs/vali
 | Before this work | **0 questions** (the whole paper sits in a bordered grid) | **Part B missing** (Q11–15), 30 of 100 marks lost | 26 questions, but wrong instructions, broken table digits, split table |
 | After | 39 / 39 questions, 80 / 80 marks | 16 / 16 questions, 100 / 100 marks | 26 / 26 questions, 100 / 100 marks |
 | Marks (hard requirement) | **PASS** — A 30 / B 25 / C 25 | **PASS** — 20 / 70 / 10 | **PASS** — 40 / 50 / 10 |
-| Verdict | PASS (3 questions flagged for teacher check) | PASS WITH TEACHER REVIEW — 3 equations need correcting | PASS (1 symbol needs teacher check) |
+| Verdict | PASS (3 questions flagged for teacher check) | PASS WITH TEACHER REVIEW — 3 equations need correcting; **generation locked until reviewed** | PASS — Q18 bars now recovered (X̄, X̿, R̄); generation locked until the teacher confirms Q18 |
 
 ---
+
+## Hardening pass: the content review gate
+
+Before this pass, a flagged equation was only a warning. A teacher could generate the EC18502 paper and the student
+saw the garbled Q12 formula (`∨`, `¿`). Corruption was **detected** but not **prevented**. Now:
+
+| Rule | How it is enforced |
+|---|---|
+| A question flagged `equation_unreadable`, `equation_check` or `symbol_lost` **blocks generation** of any examination that includes it | `generator.generate()` recomputes the gate from the content and the teacher's decisions. A stored validation status cannot unlock it. The gate covers every question that could be drawn, before random selection, so a random pick cannot slip a blocked question through |
+| The teacher must decide explicitly, per question | Two buttons on the question: **"I have corrected this"** or **"Publish as extracted (override)"**, which asks for confirmation. The decision is stored in `metadata.content_review` with the time stamped by the server and can be undone |
+| "Corrected" is checked, not trusted | If the unreadable-equation glyphs are still in the text, the question stays blocked: "You marked it as corrected, but unreadable equation symbols are still in the text" |
+| The generic "extraction warnings reviewed" tick does not clear it | Content-review findings are excluded from that tick |
+| The finding cannot be edited away | On save, the server keeps its own extraction findings. A draft that removes them is ignored |
+| The API refuses too, not only the UI | `POST /api/exams/{id}/generate` → **HTTP 409**, listing the questions |
+| Leaving the section out is allowed | Only the questions in the examination are checked |
+| Visible in the review interface | Red sidebar alert "⛔ N questions block generation" with **Show them**; red panel and "⛔ blocks generation" badge on the card; a **"Blocks generation"** status filter; on Configure, a "Generation is locked" panel lists the questions and both Generate buttons are disabled |
+
+Verified in the browser on EC18502:
+- the sidebar showed Q12, Q13 and Q14;
+- "corrected" without editing Q12 stayed blocked;
+- Configure was locked, and the API returned 409;
+- unticking Part B unlocked generation, and ticking it again locked it;
+- override on Q12 plus "corrected" on Q13/Q14 unlocked it; generation returned 200 with 100 marks;
+- each decision is stored with its timestamp.
+
+Screenshots: `12_review_gate_question.jpg` and `13_review_gate_sidebar.jpg`.
+
+Which documents are gated (all fixtures, user samples, ME18701 and the three papers re-imported):
+
+| Document | Questions behind the gate |
+|---|---|
+| EC18502 | Q12 (`equation_unreadable`), Q13, Q14 (`equation_check`) |
+| OM22001 | Q18 (`equation_check`, overbars recovered) |
+| Science-SQP, ME18701, Sample Physics (pdf/docx/md), all generated fixtures | none — unchanged behaviour |
+
+### OM22001 Q18: overbars recovered
+
+The bars in "averages (X̄) … X̿ = 99.6, R̄ = 7.0" are **filled 0.4 pt rectangles** in the page drawing, not text.
+The importer now matches thin drawn bars to the italic or equation-font letter directly beneath them, using glyph
+boxes from the PDF's character layer:
+- one bar gives U+0305 (X̄); two stacked bars give U+033F (X̿);
+- a bar with text above it is a fraction bar and is never attached;
+- long rules and table lines are never attached.
+
+Q18 now reads `X̅ … X̿=99.6, R̅=7.0`, and the plain "(R)" correctly stays without a bar.
+
+Because the recovery is geometric, Q18 still asks the teacher to confirm it (`equation_check`, with a note that bars
+were recovered). If a bar is found over an equation line but cannot be placed, the question gets `symbol_lost` and is
+blocked as well. A symbol is never dropped silently.
 
 ## Document A — Science-SQP.pdf (CBSE Class X)
 
@@ -67,7 +116,7 @@ The PDFs are **not committed**. To reproduce this report, put them in `logs/vali
 | CO / RBT | Per question, never in the text | CO1–CO5 / RBT level stored as metadata for all 16; none in question text | ✅ PASS |
 | Image associations | No figures | 0 images, 0 unassigned | ✅ PASS |
 | Tables and equations | Q2 W₁₆⁴; difference equations; filter specifications | Q2 now `W` with subscript 16 and superscript 4. Q13(a), Q14(a) difference equations readable. **Q12(a), Q13(b), Q14(b) specs** are piecewise / fraction layouts that the PDF's MathType text layer stores as fallback glyphs (`∨`, `¿`) | ⚠️ Teacher review — flagged `equation_unreadable` / `equation_check`, never presented as verified |
-| Student rendering | Matches the paper | Matches, except the three flagged equations (screenshot) | ⚠️ Limitation |
+| Student rendering | Matches the paper | Matches, except the three flagged equations (screenshot). These can no longer reach a student paper without a teacher decision (review gate) | ⚠️ Limitation, now gated |
 | Submission workflow | Submit; all written → teacher | 0/0 auto, 100 marks awaiting teacher | ✅ PASS |
 
 ## Document C — OM22001-25211048.pdf (Statistics, Q. code 323580)
@@ -83,7 +132,7 @@ The PDFs are **not committed**. To reproduce this report, put them in `logs/vali
 | OR alternatives | Q21–25 (a) OR (b), 10 marks, counted once | All five alternatives, 10 marks each, CO1–CO5 recorded | ✅ PASS |
 | Image associations | No figures | 0 images | ✅ PASS |
 | Tables | 11 data tables; Q24(a) table continues across a page break | All 11 tables; Q24(a) one table (first row "Mathematics" re-joined across the page); wrapped cells "60-70", "1000", "600" correct (were "60- 70", "100 0", "60 0") | ✅ PASS (fixed) |
-| Equations | Q18 X̄ and R̄ | Bars over X and R are drawn lines, not text: read as "X", "R"; flagged `equation_check` | ⚠️ Teacher review |
+| Equations | Q18 X̄, X̿ and R̄ | Bars are drawn rectangles, not text. They are now recovered from the drawing: "( X̅ ) … X̿=99.6, R̅=7.0", with the plain "(R)" unbarred. Still flagged `equation_check` and gated until the teacher confirms | ✅ PASS (recovered, teacher confirms) |
 | Student rendering | Matches the paper | Matches (Q24 tables shown); merged header cell "Salesman" in Q24(b) shows as a plain cell | ✅ PASS (cosmetic) |
 | Submission workflow | Submit; written → teacher | 0/0 auto, 100 marks awaiting teacher | ✅ PASS |
 
@@ -101,12 +150,12 @@ The PDFs are **not committed**. To reproduce this report, put them in `logs/vali
 | 6 | B | Part B (Q11–15) missing: "11.(a)" not a question start | was **missing** → auto-correct | Fixed |
 | 7 | B | Q2 "W 16 4" lost sub/superscript | was **incorrect** → auto-correct | Fixed (glyph-box position) |
 | 8 | B | 12(b), 14(b) marks 7 instead of 14 | was **incorrect** → auto-correct | Fixed (sub-part marks "7 + 7") |
-| 9 | B | Q12(a), Q13(b), Q14(b) MathType equations garbled in the PDF text layer | **needs teacher review** | Flagged; teacher corrects in the editor |
+| 9 | B | Q12(a), Q13(b), Q14(b) MathType equations garbled in the PDF text layer | **needs teacher review** | Flagged and **blocks generation** until the teacher corrects it or overrides |
 | 10 | B | Section title "PART- C (1 x 10 = 10 Ma rks)" | cosmetic — the space is in the PDF's own text | Not changed |
 | 11 | C | Instructions = "Engineering." (wrapped CO4) | was **incorrect** → auto-correct | Fixed |
 | 12 | C | Table cells "100 0", "60- 70"; Q24(a) table split across pages | was **incorrect** → auto-correct | Fixed |
 | 13 | C | Part B had no CO / RBT | was **missing** metadata → auto-correct | Fixed |
-| 14 | C | Q18 X̄ / R̄ bars lost (drawn lines) | **needs teacher review** | Flagged `equation_check` |
+| 14 | C | Q18 X̄ / X̿ / R̄ bars lost (drawn rectangles) | was **incorrect** → auto-correct + teacher confirms | Recovered from the drawing; gated until confirmed |
 | 15 | C | Q16 "Why a 2 × 2 Latin square … Explain" typed long answer (2 marks) | cosmetic (type only; marks correct) | Not changed |
 
 Manual corrections made during the browser test: Science Q1 answer key set to A in the editor (the source has
@@ -147,6 +196,11 @@ Concurrency through the API (`scripts/validation/loadtest.py`):
   extraction is CPU-bound Python in the same process, so health checks slow down while it runs (GIL).
 - **Generate → student paper → submit** through the API worked for all three. The student paper contained no
   answer, key, explanation or teacher material.
+- After the hardening pass, Science generates directly. EC18502 and OM22001 first get **HTTP 409** (review gate).
+  Once the script records the teacher decisions through `PUT /api/exams/{id}`, they generate (200), and submission
+  works (`logs/validation/loadtest_gate.txt`).
+  Re-imports of the three papers are identical to the previous run apart from OM Q18's bars. Run IDs and timings
+  differ as expected: Science 3.7 s, EC 0.4 s, OM 1.1 s, peak RSS ≤ 98 MB.
 - **Temporary files:** no new files in the system temp directory. Originals are kept on purpose in `uploads/<job>/`,
   apart from generated exam data (`exams/`, `assets/`, `generated/`, `attempts/`). They are not cleaned up
   automatically; on the Render free plan the disk is ephemeral and is wiped at each restart.
@@ -177,23 +231,58 @@ either needs Render's event and metrics logs from a failing request; those were 
 | `ec18502_2_q12_garbled_equation.jpg` | Q12: OR alternatives, and the MathType equation that needs a teacher's correction |
 | `om22001_1_q24_tables.jpg` | Q24 (a)/(b) tables, the first one re-joined across the page break |
 | `om22001_2_submitted.png` | Submission: 100 marks awaiting teacher |
+| `12_review_gate_question.jpg` | EC18502 Q12 with the review gate: "Blocks generation — equation needs your review", Corrected / Override buttons, "Blocks generation" filter |
+| `13_review_gate_sidebar.jpg` | Editor sidebar alert: "3 questions block generation: Q12, Q13, Q14" |
 
 ## Tests
 
-`pytest`: **87 passed, 0 failed** — 58 existing tests (image association and ME18701 included, unchanged) plus 29 new:
+`pytest`: **101 passed, 0 failed**, made up of:
+- 58 earlier tests (image association and ME18701 included, unchanged);
+- 29 from the validation pass;
+- 14 from the hardening pass.
 
-- `tests/test_real_documents.py` — 19 tests on the three papers (they skip if the PDFs are absent);
-- `tests/test_pdf_layout_regressions.py` — 10 tests on synthetic PDFs: question grid, "11.(a)", wrapped "A.",
-  picture-option labels, wrapped table cells, dashed rules.
+Test files:
+- `tests/test_real_documents.py`: 19 tests on the three papers (they skip if the PDFs are absent).
+  `test_om_parts_and_marks` now records the teacher's confirmation of Q18 before it generates the full paper. This is
+  a deliberate change of behaviour, not a weakened assertion: the same 26 questions / 100 marks are still asserted.
+  Generation being refused *without* that confirmation is asserted in the gate tests.
+- `tests/test_pdf_layout_regressions.py`: 10 tests on synthetic PDFs (question grid, "11.(a)", wrapped "A.",
+  picture-option labels, wrapped table cells, dashed rules).
+- `tests/test_content_review_gate.py`: 14 tests:
+  - the gate blocks generation;
+  - the generic "reviewed" tick does not clear it;
+  - "corrected" without fixing stays blocked; a real correction unblocks;
+  - override publishes and is recorded;
+  - an unknown decision is ignored;
+  - a stale stored status cannot unlock it;
+  - random selection cannot slip past;
+  - leaving the section out is allowed;
+  - `symbol_lost` / `equation_check` gate too;
+  - API 409, a draft cannot drop the finding, and the decision gets a server timestamp;
+  - a synthetic drawn overbar becomes X̅, while a long rule does not;
+  - EC18502 gates Q12–14, where "corrected" alone is refused for Q12 and override is accepted;
+  - OM22001 Q18 reads X̅ / X̿ / R̅ and is gated.
 
-Build checks: `compileall` clean, `scripts/check_fixtures.ps1` passes. `node --check` could not run (Node.js is not
-installed on the test machine); the frontend was not changed.
+The fixture comparison (all generated fixtures and user samples, HEAD backend vs. this one) again shows **no
+differences**.
+
+**Frontend checks.** The frontend has **no build step**: production (the `Dockerfile`) copies `frontend/` and serves
+it as-is, and there is no `package.json`. So there is no bundle to build, and the served file is the artifact.
+- `node --check frontend/app.js` passes with **Node.js v26.15.1**. Node is installed in `C:\Program Files\nodejs`,
+  but is not on the PATH, which is why the previous run could not find it.
+- `compileall` is clean and `scripts/check_fixtures.ps1` passes.
+- The browser checks above ran against the same files the image serves. They are an end-to-end check, not a
+  substitute for a build; no build exists.
 
 ## Known limitations (not fixed)
 
-1. Equations typeset with an equation editor whose text layer holds fallback glyphs (EC18502 Q12–14) cannot be
-   recovered from the text. They are flagged and must be corrected by the teacher; generation does not block on them.
-2. Overbars and other drawn math decorations (OM22001 Q18) are lost; flagged.
+1. Equations whose PDF text layer holds equation-editor fallback glyphs (EC18502 Q12–14) cannot be recovered from
+   the text. They now **block generation** until the teacher corrects them or explicitly overrides.
+2. Overbar recovery covers thin drawn bars over letters (OM22001 Q18). Other drawn decorations (hats, arrows,
+   radicals) are not recovered. Questions set with an equation editor are always gated for confirmation.
 3. Nested "either C or D" choices inside a question are kept as printed text, not as a structured choice.
 4. Merged table header cells are rendered as plain cells.
-5. The 502 on Render is not reproduced or explained (see above).
+5. The 502 on Render is not reproduced or explained (see above). Nothing in this pass changes that, and it is
+   **not claimed fixed**.
+6. The gate is per question and recomputed on every validation. A teacher's override is deliberate and recorded,
+   but nothing stops a teacher from choosing it.

@@ -19,13 +19,31 @@ from .storage import ATTEMPTS, GENERATED, load_json, save_json
 TRUSTED = ("extracted", "teacher_confirmed")
 
 
+class ReviewRequiredError(ValueError):
+    """Generation refused: questions in the selection may carry corrupted content the teacher has not reviewed."""
+
+    def __init__(self, numbers: list[str]):
+        self.numbers = numbers
+        super().__init__(
+            f"The examination cannot be generated yet: question(s) {', '.join(numbers)} contain equations or symbols that "
+            "may not have been extracted correctly. Open each one in the review editor, correct it and confirm, or "
+            "explicitly choose “Publish as extracted”. You can also leave their section out of the examination.")
+
+
 def generate(exam: Exam) -> dict:
+    from .validation import blocking_questions  # local import: validation imports the importers package
+
     s = exam.settings
     seed = random.randrange(1 << 30)
     rng = random.Random(seed)
     pool = [q for q in exam.questions if not s.included_sections or q.section_id in s.included_sections]
     excluded = [q for q in pool if q.validation.status == "error"]
     pool = [q for q in pool if q.validation.status != "error"]
+    # the gate is recomputed from the content and the teacher's decisions, never taken from a stored status, and covers
+    # every question that could be drawn (before any random selection), so the result never depends on luck
+    blocked = blocking_questions(exam, pool)
+    if blocked:
+        raise ReviewRequiredError([q.number or str(exam.questions.index(q) + 1) for q in blocked])
     if s.shuffle_questions:
         rng.shuffle(pool)
     if s.question_limit and s.question_limit < len(pool):

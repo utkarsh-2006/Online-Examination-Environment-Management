@@ -14,7 +14,7 @@ from . import generator, pipeline, resources, storage
 from .importers import ocr, pdf_importer
 from .richtext import _tex_to_mathml
 from .schema import QUESTION_TYPES, Exam
-from .validation import exam_stats, validate_exam
+from .validation import REVIEW_STATUSES, exam_stats, validate_exam
 
 FRONTEND = Path(__file__).resolve().parents[2] / "frontend"
 
@@ -33,6 +33,27 @@ async def security_headers(request: Request, call_next):
     if request.url.path.startswith("/api/") or request.url.path.endswith((".js", ".css", ".html", "/")):
         resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+def _stamp_content_reviews(exam: Exam, old: Exam) -> None:
+    """The extraction findings are the server's: an edited draft cannot drop them (which would bypass the review gate).
+    A teacher's content-review decision is kept with the time the server first saw it."""
+    from .schema import now_iso
+
+    prev = {q.id: q for q in old.questions}
+    for q in exam.questions:
+        o = prev.get(q.id)
+        if o is not None:
+            q.metadata["extraction_issues"] = o.metadata.get("extraction_issues", [])
+        review = q.metadata.get("content_review")
+        if review is None:
+            continue
+        if not isinstance(review, dict) or review.get("status") not in REVIEW_STATUSES:
+            q.metadata.pop("content_review", None)  # anything else is not a decision
+            continue
+        before = (o.metadata.get("content_review") or {}) if o is not None else {}
+        same = isinstance(before, dict) and before.get("status") == review["status"] and before.get("at")
+        q.metadata["content_review"] = {"status": review["status"], "at": before["at"] if same else now_iso(), "by": "teacher"}
 
 
 def _exam_or_404(exam_id: str) -> Exam:
@@ -100,6 +121,7 @@ def put_exam(exam_id: str, exam: Exam = Body(...)):
         raise HTTPException(400, "Examination id mismatch")
     exam.import_report = old.import_report  # the import report is not editable
     exam.created_at = old.created_at
+    _stamp_content_reviews(exam, old)
     validate_exam(exam)
     storage.save_exam(exam)
     return _with_stats(exam)
@@ -126,6 +148,9 @@ def generate(exam_id: str):
     validate_exam(exam)
     try:
         paper = generator.generate(exam)
+    except generator.ReviewRequiredError as e:
+        # 409: the draft is fine to keep editing, but it is not in a state that may be published
+        raise HTTPException(409, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
     exam.status = "generated"

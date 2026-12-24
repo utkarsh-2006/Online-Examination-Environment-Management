@@ -137,6 +137,9 @@ class ValidationIssue(BaseModel):
     code: str
     severity: Literal["info", "warning", "error"] = "warning"
     message: str
+    # content that may be corrupted (unreadable equations, lost symbols): the examination cannot be generated while a
+    # question it includes has a blocking issue, until the teacher corrects it or explicitly publishes it as extracted
+    blocking: bool = False
 
 
 class Validation(BaseModel):

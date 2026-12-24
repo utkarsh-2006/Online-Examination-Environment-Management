@@ -339,8 +339,92 @@ def _apply_question_grid(t, items: list[Item], pno: int, edges_hint: Optional[li
     return items
 
 
+OVERLINE = {1: "\u0305", 2: "\u033f"}  # combining overline / double overline: X̄ (mean), X̿ (grand mean)
+MAX_BARS = 1500  # more short strokes than this on one page is a drawing, not equations: skip overbar recovery
+
+
+def _thin_bars(page) -> list:
+    """Short horizontal strokes (filled hairline rectangles or lines) that equation editors draw as overbars."""
+    bars = []
+    try:
+        drawings = page.get_drawings()
+    except Exception:  # noqa: BLE001 - a broken drawing list must not stop the import
+        return bars
+    for d in drawings:
+        r = d.get("rect")
+        if r is None or not (2.5 <= r.width <= 20 and r.height <= 1.2):
+            continue
+        if any(it[0] not in ("re", "l") for it in d.get("items", [])):
+            continue
+        bars.append(r)
+    return bars
+
+
+def _recover_overbars(page, flags, bars) -> tuple[dict, list]:
+    """Map span key -> span text with combining overlines, for letters that have an overbar drawn right above them.
+
+    A bar counts only when it is about one glyph wide, sits on the glyph's top edge, the glyph is a letter in italic /
+    equation type, and no glyph rests on the bar from above (that would be a fraction bar). Bars near equation text
+    that cannot be attributed this way are returned so the question can be flagged.
+    """
+    if len(bars) > MAX_BARS:  # hatching / charts drawn as thousands of strokes: not equation overbars
+        return {}, []
+    raw = page.get_text("rawdict", flags=flags)
+    by_row: dict = {}  # glyphs indexed by the 8 pt band of their top edge, so each bar only looks at nearby glyphs
+    for blk in raw.get("blocks", []):
+        for ln in blk.get("lines", []):
+            for s in ln.get("spans", []):
+                text = "".join(c["c"] for c in s.get("chars", []))
+                key = (tuple(round(v, 1) for v in s["bbox"]), text)
+                mathy = bool(s.get("flags", 0) & 2) or bool(MATH_FONT.search(s.get("font", "")))
+                for i, c in enumerate(s.get("chars", [])):
+                    by_row.setdefault(int(c["bbox"][1] // 8), []).append((key, i, c, mathy))
+
+    def near(y_from: float, y_to: float):
+        for band in range(int(y_from // 8), int(y_to // 8) + 1):
+            yield from by_row.get(band, ())
+
+    marks: dict = {}
+    unattributed = []
+    for b in bars:
+        best = None
+        for key, i, c, mathy in near(b.y0 - 12, b.y0 + 4):
+            cx0, cy0, cx1, cy1 = c["bbox"]
+            w, hgt = cx1 - cx0, cy1 - cy0
+            if w <= 0 or hgt <= 0:
+                continue
+            if not (cx0 - 2.5 <= b.x0 and b.x1 <= cx1 + 2.5 and 0.6 * w <= b.width <= 1.8 * w):
+                continue
+            if not (cy0 - 4 <= b.y0 and b.y1 <= cy0 + 0.3 * hgt):
+                continue
+            dist = abs((b.x0 + b.x1) / 2 - (cx0 + cx1) / 2)
+            if best is None or dist < best[0]:
+                best = (dist, key, i, c, mathy)
+        if best is None:
+            continue
+        _, key, i, c, mathy = best
+        # a glyph resting on the bar from above makes it a fraction bar
+        fraction = any(cc is not c and cc["bbox"][0] < b.x1 and cc["bbox"][2] > b.x0 and cc["bbox"][1] < b.y0
+                       and cc["bbox"][3] > b.y0 - 1.5 and cc["c"].strip() for _, _, cc, _ in near(b.y0 - 48, b.y0))
+        if fraction:
+            continue
+        if c["c"].isalpha() and mathy:
+            marks.setdefault(key, {}).setdefault(i, 0)
+            marks[key][i] += 1
+        else:
+            unattributed.append(b)
+    out = {}
+    for key, pos in marks.items():
+        text = key[1]
+        out[key] = "".join(ch + (OVERLINE.get(min(pos.get(i, 0), 2), "") if pos.get(i) else "") for i, ch in enumerate(text))
+    return out, unattributed
+
+
 def _page_lines(page) -> list[Item]:
-    d = page.get_text("dict", flags=fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES)
+    flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+    d = page.get_text("dict", flags=flags)
+    bars = _thin_bars(page)
+    overbars, lost = _recover_overbars(page, flags, bars) if bars else ({}, [])
     items: list[Item] = []
     for blk in d.get("blocks", []):
         if blk.get("type") != 0:
@@ -349,6 +433,18 @@ def _page_lines(page) -> list[Item]:
             spans = [s for s in ln.get("spans", []) if s.get("text")]
             if not spans:
                 continue
+            recovered = False
+            if overbars:
+                fixed = []
+                for s in spans:
+                    new = overbars.get((tuple(round(v, 1) for v in s["bbox"]), s["text"]))
+                    if new is not None:
+                        s = dict(s, text=new)
+                        recovered = True
+                    fixed.append(s)
+                spans = fixed
+            lx0, ly0, lx1, ly1 = ln["bbox"]
+            lost_here = any(lx0 - 2 <= b.x0 and b.x1 <= lx1 + 2 and ly0 - 4 <= b.y0 <= ly0 + 0.3 * (ly1 - ly0) for b in lost)
             sizes = [s["size"] for s in spans if s["text"].strip()]
             line_size = max(sizes) if sizes else spans[0]["size"]
             # dominant baseline = origin y of the largest span
@@ -368,8 +464,10 @@ def _page_lines(page) -> list[Item]:
             x0, y0, x1, y1 = ln["bbox"]
             # equation-editor glyphs (OpenSymbol, Symbol, Cambria Math, MT Extra …): the formula's layout may not survive
             math = any(MATH_FONT.search(s.get("font", "")) and MATH_CHARS.search(s["text"]) for s in spans)
+            # "math_lost": a drawn symbol (bar) over this line could not be placed; "math_bar": overbars were recovered
+            style = "math_lost" if lost_here and (math or recovered) else "math_bar" if recovered else "math" if math else ""
             items.append(Item(x0, y0, x1, y1, rich=rich, plain=plain, size=line_size, bold=total > 0 and bold_chars >= total * 0.9,
-                              style="math" if math else ""))
+                              style=style))
     return items
 
 
@@ -393,7 +491,7 @@ def _merge_rows(items: list[Item]) -> list[Item]:
         confs = [i.conf for i in g if i.conf is not None]
         rich, plain = _join_row(g)
         styles = {i.style for i in g}
-        style = "group_instruction" if styles == {"group_instruction"} else "math" if "math" in styles else ""
+        style = ("group_instruction" if styles == {"group_instruction"} else next((m for m in ("math_lost", "math_bar", "math") if m in styles), ""))
         merged.append(Item(min(i.x0 for i in g), min(i.y0 for i in g), max(i.x1 for i in g), max(i.y1 for i in g),
                            rich=rich, plain=plain, size=max(i.size for i in g), bold=all(i.bold for i in g),
                            conf=min(confs) if confs else None, style=style))
