@@ -430,6 +430,7 @@ function filteredQuestions(exam) {
       if (f.status === "imgcheck" && ![...q.assets, ...(q.parts || []).flatMap((p) => p.assets)].some((a) => a.association && a.association.confidence === "medium")
         && !(q.validation?.issues || []).some((i) => ["image_unassigned", "figure_missing"].includes(i.code))) return false;
       if (f.status === "ok" && st !== "ok") return false;
+      if (f.status === "blocking" && !isBlocking(q)) return false;
     }
     if (needle && !(plain(q.text) + " " + Object.values(q.translations || {}).map(plain).join(" ") + " " + q.options.map((o) => plain(o.text)).join(" ")
       + " " + (q.parts || []).map((p) => plain(p.text)).join(" ")).toLowerCase().includes(needle)) return false;
@@ -437,13 +438,54 @@ function filteredQuestions(exam) {
   });
 }
 
+// ---- content review gate: suspect equations / symbols block generation until the teacher decides (server-enforced)
+const isBlocking = (q) => (q.validation?.issues || []).some((i) => i.blocking);
+const hasContentReview = (q) => (q.validation?.issues || []).some((i) => ["equation_unreadable", "equation_check", "symbol_lost"].includes(i.code));
+
+function reviewGatePanel(q, redraw) {
+  if (!hasContentReview(q)) return null;
+  const blocking = isBlocking(q);
+  const decision = q.metadata?.content_review?.status;
+  const s = q.source || {};
+  const decide = async (status) => {
+    if (status === "override" && !confirm("Publish this question exactly as extracted?\n\nThe equations or symbols may be wrong in the student examination. Only do this if you have compared the question with the source page and it is acceptable.")) return;
+    q.metadata.content_review = status ? { status } : null;
+    if (!status) delete q.metadata.content_review;
+    markDirty();
+    await saveExam();
+    ed.open.add(q.id);
+    drawEditor(state.exam);
+    setTimeout(() => document.getElementById(`q-${q.id}`)?.scrollIntoView({ block: "center" }), 30);
+  };
+  if (blocking) {
+    return h("div", { class: "gate gate-block", role: "alert" },
+      h("div", { class: "gate-title" }, "⛔ Blocks generation — equation needs your review"),
+      h("p", { class: "small" }, `This question contains an equation or symbol that may not have been extracted correctly. Compare it with ${s.document || "the source"}${s.page ? `, page ${s.page}` : ""}, fix it with Edit, then confirm. The examination cannot be generated until you decide.`),
+      decision === "corrected" ? h("p", { class: "small gate-warn" }, "You marked it as corrected, but unreadable equation symbols are still in the text.") : null,
+      h("div", { class: "row" },
+        h("button", { class: "btn sm primary", onclick: () => decide("corrected") }, "✓ I have corrected this"),
+        h("button", { class: "btn sm danger", onclick: () => decide("override") }, "Publish as extracted (override)"),
+        decision ? h("button", { class: "btn sm ghost", onclick: () => decide(null) }, "Undo decision") : null));
+  }
+  return h("div", { class: "gate gate-done" },
+    h("span", { class: "small" }, decision === "override" ? "⚠ Equations published as extracted — teacher override" : "✓ Equations checked and corrected by the teacher",
+      q.metadata?.content_review?.at ? ` (${new Date(q.metadata.content_review.at).toLocaleString()})` : ""),
+    h("button", { class: "btn sm ghost", onclick: () => decide(null) }, "Undo"));
+}
+
 function drawEditor(exam) {
   const st = exam.stats || {};
   const secs = Object.fromEntries(exam.sections.map((s) => [s.id, s]));
   const listEl = h("div");
   const setFilter = (k, v) => { ed.filter[k] = v; ed.page = 0; drawList(); };
+  const blockedNow = exam.questions.filter(isBlocking);
 
   const side = h("aside", { class: "side" },
+    blockedNow.length ? h("div", { class: "panel gate gate-block", role: "alert" },
+      h("div", { class: "gate-title" }, `⛔ ${blockedNow.length} question${blockedNow.length === 1 ? "" : "s"} block generation`),
+      h("p", { class: "small" }, "Equations or symbols that may be corrupted: ", blockedNow.map((q) => `Q${q.number || exam.questions.indexOf(q) + 1}`).join(", "),
+        ". Correct and confirm each one, or publish it as extracted."),
+      h("button", { class: "btn sm", onclick: () => setFilterUI("status", "blocking") }, "Show them")) : null,
     h("div", { class: "panel" },
       h("div", { class: "row" }, h("span", { class: "badge b-fmt" }, exam.import_report?.format || "?"), h("span", { class: "small muted" }, exam.import_report?.filename)),
       h("h3", { style: { marginTop: "8px" } }, exam.title),
@@ -473,7 +515,7 @@ function drawEditor(exam) {
   const fType = h("select", { onchange: (e) => setFilter("type", e.target.value) }, h("option", { value: "" }, "All types"),
     Object.entries(TYPE_LABELS).map(([k, v]) => h("option", { value: k, selected: ed.filter.type === k }, v)));
   const fStatus = h("select", { onchange: (e) => setFilter("status", e.target.value) },
-    [["", "All statuses"], ["review", "Needs review / errors"], ["error", "Errors only"], ["missing", "Answer missing"], ["uncertain", "Answer uncertain"], ["lowconf", "Low confidence"], ["images", "With images"], ["imgcheck", "Images to check"], ["ok", "Validated OK"]]
+    [["", "All statuses"], ["blocking", "Blocks generation"], ["review", "Needs review / errors"], ["error", "Errors only"], ["missing", "Answer missing"], ["uncertain", "Answer uncertain"], ["lowconf", "Low confidence"], ["images", "With images"], ["imgcheck", "Images to check"], ["ok", "Validated OK"]]
       .map(([k, v]) => h("option", { value: k, selected: ed.filter.status === k }, v)));
   const fSection = exam.sections.length ? h("select", { onchange: (e) => setFilter("section", e.target.value) }, h("option", { value: "" }, "All sections"),
     exam.sections.map((s) => h("option", { value: s.id, selected: ed.filter.section === s.id }, s.title.slice(0, 60)))) : null;
@@ -734,7 +776,7 @@ function questionView(q, lang = null) {
   if (ocrLines?.length) box.append(h("div", { class: "small", style: { marginTop: "6px", color: "var(--warn)" } }, "Low-confidence OCR lines: ",
     ocrLines.map((l) => h("span", { class: "badge b-warn", style: { marginRight: "4px" } }, `“${l.text.slice(0, 50)}” ${pct(l.confidence)}`))));
   const issues = (q.validation?.issues || []);
-  if (issues.length) box.append(h("ul", { class: "issues" }, issues.map((i) => h("li", { class: i.severity }, i.message))));
+  if (issues.length) box.append(h("ul", { class: "issues" }, issues.map((i) => h("li", { class: i.blocking ? "error" : i.severity }, i.message))));
   const s = q.source || {};
   box.append(h("div", { class: "src" }, "Source: ", h("b", null, s.document || "?"), s.page ? ` · page ${s.page}` : "", s.locator && s.locator !== `page ${s.page}` ? ` · ${s.locator}` : "",
     q.answer.note ? h("div", null, "Answer evidence: ", q.answer.raw ? h("span", { class: "mono" }, q.answer.raw, " ") : "", "— ", q.answer.note) : null,
@@ -757,6 +799,7 @@ function questionCard(q, secs) {
     h("span", { class: "badge " + acls }, alabel, answerSummary(q) ? `: ${answerSummary(q)}` : ""),
     h("span", { class: "badge " + (vs === "ok" ? "b-ok" : vs === "error" ? "b-err" : "b-warn") }, vs === "ok" ? "✓ valid" : vs === "error" ? "error" : "review"),
     q.metadata?.reviewed ? h("span", { class: "badge b-info" }, "reviewed") : null,
+    isBlocking(q) ? h("span", { class: "badge b-err", title: "Suspect equation or symbol: review it before the examination can be generated" }, "⛔ blocks generation") : null,
     confNode(q.confidence),
     h("span", { class: "small muted" }, `${q.marks} mark${q.marks === 1 ? "" : "s"}`),
     q.section_id && secs[q.section_id] ? h("span", { class: "small muted", title: secs[q.section_id].title }, "· ", secs[q.section_id].title.slice(0, 28)) : null,
@@ -766,7 +809,7 @@ function questionCard(q, secs) {
       h("button", { class: "btn sm ghost", title: "Move down", "aria-label": "Move question down", disabled: idx === exam.questions.length - 1, onclick: () => move(1) }, "↓"),
       h("button", { class: "btn sm" + (isOpen ? " primary" : ""), "aria-expanded": isOpen ? "true" : "false", onclick: () => { isOpen ? ed.open.delete(q.id) : ed.open.add(q.id); redraw(); } }, isOpen ? "Done" : "Edit"),
       h("button", { class: "btn sm ghost danger", onclick: () => { if (confirm("Delete this question?")) { exam.questions.splice(exam.questions.indexOf(q), 1); markDirty(); card.remove(); } } }, "Delete")));
-  card.append(head, questionView(q));
+  card.append(head, reviewGatePanel(q, redraw) || "", questionView(q));
   if (isOpen) card.append(editBox(q, redraw));
 
   function move(d) {
@@ -819,21 +862,31 @@ function editBox(q, redraw) {
     change(); redraw();
   } }, Object.entries(TYPE_LABELS).map(([k, v]) => h("option", { value: k, selected: q.type === k }, v)));
 
-  const marks = h("input", { type: "number", min: 0, step: 0.5, value: q.marks, onchange: (e) => { q.marks = parseFloat(e.target.value) || 0; change(); redraw(); } });
+  // a question made of parts carries its parts' marks: one alternative's marks for "(a) OR (b)", the sum otherwise
+  const partsTotal = () => {
+    if (!q.parts?.length || q.parts.some((p) => p.marks === null || p.marks === undefined)) return null;
+    const m = q.parts.map((p) => Number(p.marks));
+    return q.part_mode === "alternatives" ? Math.max(...m) : m.reduce((a, b) => a + b, 0);
+  };
+  const syncMarks = () => { const t = partsTotal(); if (t !== null) q.marks = t; };
+  const derived = partsTotal() !== null;
+  const marks = h("input", { type: "number", min: 0, step: 0.5, value: q.marks, disabled: derived,
+    title: derived ? (q.part_mode === "alternatives" ? "Set by the part marks: the student answers one alternative, so it counts once" : "Set by the part marks (sum of the parts)") : "",
+    onchange: (e) => { q.marks = parseFloat(e.target.value) || 0; change(); redraw(); } });
   const secSel = h("select", { onchange: (e) => { q.section_id = e.target.value || null; change(); } }, h("option", { value: "" }, "(no section)"),
     exam.sections.map((s) => h("option", { value: s.id, selected: q.section_id === s.id }, s.title.slice(0, 60))));
 
   box.append(h("div", { class: "grid cols-3" }, h("label", { class: "field" }, "Question type", typeSel), h("label", { class: "field" }, "Marks", marks), h("label", { class: "field" }, "Section", secSel)));
   box.append(h("label", { class: "field" }, q.parts?.length ? "Common question text (before the parts, may be empty)" : "Question text", richArea(q.text, (v) => { q.text = v; change(); })));
   if (q.parts?.length) {
-    box.append(h("label", { class: "field" }, "Parts", h("select", { onchange: (e) => { q.part_mode = e.target.value; change(); redraw(); } },
+    box.append(h("label", { class: "field" }, "Parts", h("select", { onchange: (e) => { q.part_mode = e.target.value; syncMarks(); change(); redraw(); } },
       h("option", { value: "alternatives", selected: q.part_mode === "alternatives" }, "Alternatives — the student answers one (printed with OR)"),
       h("option", { value: "all", selected: q.part_mode !== "alternatives" }, "Sub-parts — the student answers all of them"))));
     for (const p of q.parts) {
       box.append(h("div", { class: "part-edit" },
         h("div", { class: "grid cols-3" },
           h("label", { class: "field" }, "Part label", h("input", { type: "text", maxlength: 4, value: p.label, oninput: (e) => { p.label = e.target.value.trim(); change(); } })),
-          h("label", { class: "field" }, "Part marks", h("input", { type: "number", min: 0, step: 0.5, value: p.marks ?? "", onchange: (e) => { p.marks = e.target.value === "" ? null : parseFloat(e.target.value); change(); redraw(); } }))),
+          h("label", { class: "field" }, "Part marks", h("input", { type: "number", min: 0, step: 0.5, value: p.marks ?? "", onchange: (e) => { p.marks = e.target.value === "" ? null : parseFloat(e.target.value); syncMarks(); change(); redraw(); } }))),
         h("label", { class: "field" }, `Part (${p.label || "?"}) text`, richArea(p.text, (v) => { p.text = v; change(); }, 2))));
     }
   }
@@ -917,7 +970,8 @@ function editBox(q, redraw) {
   box.append(h("div", { class: "row" },
     ["extracted", "uncertain"].includes(q.answer.status) && (q.answer.option_ids.length || q.answer.text.length || Object.keys(q.answer.pairs).length)
       ? h("button", { class: "btn sm primary", onclick: () => { q.answer.status = "teacher_confirmed"; q.answer.note = (q.answer.note ? q.answer.note + "; " : "") + "confirmed by teacher"; change(); redraw(); } }, "✓ Confirm this answer") : null,
-    h("label", { class: "check small" }, h("input", { type: "checkbox", checked: !!q.metadata.reviewed, onchange: (e) => { q.metadata.reviewed = e.target.checked; change(); } }), "Mark extraction warnings as reviewed"),
+    h("label", { class: "check small", title: hasContentReview(q) ? "Equation checks are not cleared by this box: use the review buttons at the top of the question" : "" },
+      h("input", { type: "checkbox", checked: !!q.metadata.reviewed, onchange: (e) => { q.metadata.reviewed = e.target.checked; change(); } }), "Mark extraction warnings as reviewed"),
     h("span", { class: "spacer" }),
     h("button", { class: "btn sm", onclick: async () => { await saveExam(); ed.open.add(q.id); drawEditor(state.exam); setTimeout(() => document.getElementById(`q-${q.id}`)?.scrollIntoView({ block: "center" }), 30); } }, "Save & re-validate")));
   return box;
@@ -948,6 +1002,8 @@ async function viewConfig(id) {
   const secBoxes = exam.sections.map((sec) => h("label", { class: "check" }, h("input", { type: "checkbox", value: sec.id, checked: included.has(sec.id) }), `${sec.title} `, h("span", { class: "muted small" }, `(${secCount[sec.id] || 0})`)));
   const readiness = h("div");
   const genInfo = h("div", { class: "small genbar-info" });
+  const genBtns = [];  // the same action is offered in the readiness panel (wide screens) and in a sticky bottom bar (phones)
+  let readyBlocked = false;
   function computeReadiness() {
     const inc = exam.sections.length ? new Set(secBoxes.map((l) => l.querySelector("input")).filter((i) => i.checked).map((i) => i.value)) : null;
     const pool = exam.questions.filter((q) => !inc || !exam.sections.length || inc.has(q.section_id));
@@ -957,11 +1013,20 @@ async function viewConfig(id) {
     const n = lim ? Math.min(lim, usable) : usable;
     const noKey = pool.filter((q) => OBJECTIVE.has(q.type) && !["extracted", "teacher_confirmed"].includes(q.answer.status)).length;
     const subj = pool.filter((q) => !OBJECTIVE.has(q.type)).length;
-    genInfo.textContent = n === 0 ? "No questions available" : `${n} question${n === 1 ? "" : "s"} ready${errs.length ? ` · ${errs.length} excluded` : ""}`;
-    genInfo.style.color = n === 0 ? "var(--err)" : "";
+    const blocked = pool.filter((q) => q.validation.status !== "error" && isBlocking(q));
+    readyBlocked = blocked.length > 0;
+    genBtns.forEach((b) => { b.disabled = readyBlocked; b.title = readyBlocked ? "Review the questions that block generation first" : ""; });
+    genInfo.textContent = blocked.length ? `${blocked.length} question${blocked.length === 1 ? "" : "s"} must be reviewed first`
+      : n === 0 ? "No questions available" : `${n} question${n === 1 ? "" : "s"} ready${errs.length ? ` · ${errs.length} excluded` : ""}`;
+    genInfo.style.color = n === 0 || blocked.length ? "var(--err)" : "";
     setKids(readiness, h("div", { class: "stat-grid sg-2" },
       statBox(n, "questions in the generated exam"), statBox(errs.length, "excluded (validation errors)"),
       statBox(noKey, "objective without trusted key → manual marking"), statBox(subj, "subjective → teacher evaluation")),
+      blocked.length ? h("div", { class: "gate gate-block", role: "alert" },
+        h("div", { class: "gate-title" }, `⛔ Generation is locked: ${blocked.length} question${blocked.length === 1 ? "" : "s"} may contain corrupted equations or symbols`),
+        h("p", { class: "small" }, blocked.map((q) => `Q${q.number || exam.questions.indexOf(q) + 1}`).join(", "),
+          " — correct and confirm each one in the review editor, or publish it as extracted. You can also leave its section out."),
+        h("a", { class: "btn sm", href: `#/exam/${exam.id}/edit`, onclick: () => { ed.filter.status = "blocking"; ed.page = 0; } }, "Review them")) : null,
       errs.length ? h("p", { class: "small", style: { color: "var(--err)" } }, `${errs.length} question(s) have validation errors and will be left out. Fix them in the editor to include them.`) : null,
       n === 0 ? h("p", { class: "small", style: { color: "var(--err)" } }, "No questions available — include a section or fix errors.") : null);
   }
@@ -988,9 +1053,7 @@ async function viewConfig(id) {
     s.included_sections = chosen.length === exam.sections.length ? [] : chosen;
     state.dirty = true;
   }
-  // the same action is offered in the readiness panel (wide screens) and in a sticky bottom bar (phones)
-  const genBtns = [];
-  const setGen = (busy) => genBtns.forEach((b) => { b.disabled = busy; b.textContent = busy ? "Generating…" : "Generate Examination"; });
+  const setGen = (busy) => genBtns.forEach((b) => { b.disabled = busy || readyBlocked; b.textContent = busy ? "Generating…" : "Generate Examination"; });
   async function generate() {
     collect();
     setGen(true);
@@ -1038,6 +1101,7 @@ async function viewConfig(id) {
             h("div", { class: "small" }, h("span", { class: "badge b-info" }, m.kind.replace("_", " ")), " ", m.title || ""),
             m.text ? richNode(m.text, "div") : null))) : null)),
     h("div", { class: "genbar mob-only" }, genInfo, genButton()));
+  computeReadiness();  // again, now that both Generate buttons exist, so a locked examination starts locked
 }
 
 // ============================================================ STUDENT EXAM ===

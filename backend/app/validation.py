@@ -6,18 +6,77 @@ always reflects the current state of the content.
 from __future__ import annotations
 
 from collections import Counter
+from typing import Optional
 
 from .importers.figures import references
 from .richtext import to_plain
 from .schema import OBJECTIVE_TYPES, AssetAssociation, Exam, Question, Validation, ValidationIssue
 
 
+# Extraction issues that mean the content itself may be wrong. Ticking "extraction warnings reviewed" does not clear
+# them: the teacher must record a decision for the question (metadata["content_review"]):
+#   {"status": "corrected"}  - the teacher fixed the content in the editor (re-checked: unreadable glyphs must be gone)
+#   {"status": "override"}   - the teacher explicitly publishes the content exactly as extracted
+CONTENT_REVIEW_CODES = {
+    "equation_unreadable": "unreadable equation",
+    "equation_check": "equation to check",
+    "symbol_lost": "missing symbol",
+}
+REVIEW_STATUSES = ("corrected", "override")
+
+
+def _question_texts(q: Question) -> list[str]:
+    return [q.text, q.assertion, q.reason, *[p.text for p in q.parts], *[o.text for o in q.options]]
+
+
+def still_garbled(q: Question) -> bool:
+    """The fallback glyphs of an unreadable equation (∨, ¿, runs of one-letter fragments) are still in the text."""
+    import re
+
+    from .importers.segmenter import GARBLED_MATH  # local import: the importers package imports this module's peers
+
+    return any(GARBLED_MATH.search(to_plain(re.sub(r"<table.*?</table>", " ", t or "", flags=re.S))) for t in _question_texts(q) if t)
+
+
+def content_review_issues(q: Question) -> list[ValidationIssue]:
+    """The review gate of one question, computed from its extraction issues and the teacher's recorded decision."""
+    codes = [i for i in q.metadata.get("extraction_issues", []) if i.get("code") in CONTENT_REVIEW_CODES]
+    if not codes:
+        return []
+    review = q.metadata.get("content_review") or {}
+    status = review.get("status") if isinstance(review, dict) else None
+    out: list[ValidationIssue] = []
+    for i in codes:
+        code, msg = i.get("code", ""), i.get("message", "")
+        if status == "override":
+            out.append(ValidationIssue(code=code, severity="info", message=f"{msg} — The teacher chose to publish this content "
+                                                                           "exactly as extracted (override)."))
+        elif status == "corrected" and code == "equation_unreadable" and still_garbled(q):
+            out.append(ValidationIssue(code=code, severity="warning", blocking=True, message=(
+                "Marked as corrected, but the text still contains unreadable equation symbols (such as ∨ or ¿). Correct the "
+                "equation, or choose “Publish as extracted” to override. The examination cannot be generated until then.")))
+        elif status == "corrected":
+            out.append(ValidationIssue(code=code, severity="info", message=f"{msg} — Checked and corrected by the teacher."))
+        else:
+            out.append(ValidationIssue(code=code, severity="warning", blocking=True, message=(
+                f"{msg} This question blocks generation: correct it and confirm “I have corrected this”, or choose "
+                "“Publish as extracted” to override.")))
+    return out
+
+
+def blocking_questions(exam: Exam, questions: Optional[list] = None) -> list[Question]:
+    """Questions whose content must be reviewed before a student paper may be generated (recomputed, never cached)."""
+    return [q for q in (questions if questions is not None else exam.questions)
+            if any(i.blocking for i in content_review_issues(q))]
+
+
 def validate_question(q: Question) -> Validation:
     issues: list[ValidationIssue] = []
     reviewed = bool(q.metadata.get("reviewed"))
+    issues.extend(content_review_issues(q))
     for i in q.metadata.get("extraction_issues", []):
-        if i.get("code") in ("figure_missing", "image_unassigned"):
-            continue  # recomputed live below / in validate_exam
+        if i.get("code") in ("figure_missing", "image_unassigned") or i.get("code") in CONTENT_REVIEW_CODES:
+            continue  # recomputed live below / in validate_exam; content-review codes are handled by the gate above
         sev = i.get("severity", "warning")
         if reviewed and sev != "error":
             sev = "info"
@@ -52,7 +111,12 @@ def validate_question(q: Question) -> Validation:
         if len(q.options) < 2:
             add("too_few_options", "error", "A multiple-choice question needs at least two options.")
         empties = [o.label for o in q.options if not to_plain(o.text) and not o.translations]
-        if empties:
+        pictured = {a.caption for a in all_assets if a.caption}
+        if empties and all(f"Option {lab}" in pictured for lab in empties):
+            # the source prints these options as pictures: each is shown with the question, captioned "Option A", …
+            add("picture_options", "warning", f"Option(s) {', '.join(empties)} are pictures, shown with the question and captioned "
+                                              "by option; check their order against the source.")
+        elif empties:
             add("empty_option", "error", f"Option(s) {', '.join(empties)} are empty.")
         texts = [to_plain(o.text).lower() for o in q.options if to_plain(o.text)]
         if len(texts) != len(set(texts)):
@@ -123,9 +187,37 @@ def sync_associations(exam: Exam) -> None:
             a.association.suggested_target = ""
 
 
+def part_marks_total(q) -> Optional[float]:
+    """The marks a question with parts contributes to the paper: one alternative's marks when the student answers
+    either (a) or (b) (the largest, if they differ), the sum when every part is answered. None when a part has no marks."""
+    if not q.parts or any(p.marks is None for p in q.parts):
+        return None
+    marks = [float(p.marks) for p in q.parts]
+    return max(marks) if q.part_mode == "alternatives" else sum(marks)
+
+
+def sync_part_marks(exam: Exam) -> None:
+    """A question made of parts carries the marks its parts give it, so OR alternatives are never counted twice."""
+    for q in exam.questions:
+        total = part_marks_total(q)
+        if total is not None:
+            q.marks = total
+
+
+def section_marks(exam: Exam) -> list[dict]:
+    """Each section's computed marks next to what its heading declares ("5 x 14 = 70 Marks")."""
+    out = []
+    for s in exam.sections:
+        qs = [q for q in exam.questions if q.section_id == s.id]
+        out.append({"id": s.id, "title": s.title, "questions": len(qs), "computed_marks": sum(q.marks for q in qs),
+                    "declared_questions": s.declared_questions, "declared_marks": s.declared_total})
+    return out
+
+
 def validate_exam(exam: Exam) -> Exam:
     sec_ids = {s.id for s in exam.sections}
     sync_associations(exam)
+    sync_part_marks(exam)
     waiting: dict[str, int] = {}
     for a in exam.unassigned_assets:
         if a.association and a.association.method != "teacher_excluded" and a.association.suggested_question_id:
@@ -163,6 +255,7 @@ def exam_stats(exam: Exam) -> dict:
         "objective_questions": len(objective),
         "objective_with_key": sum(1 for q in objective if q.answer.status in ("extracted", "teacher_confirmed") and (q.answer.option_ids or q.answer.text or q.answer.pairs)),
         "validation": {k: val.get(k, 0) for k in ("ok", "needs_review", "error")},
+        "review_required": [q.number or str(i + 1) for i, q in enumerate(qs) if any(x.blocking for x in q.validation.issues)],
         "avg_confidence": round(sum(conf) / len(conf), 3) if conf else None,
         "low_confidence": sum(1 for c in conf if c < 0.7),
         "with_images": sum(1 for q in qs if q.assets or any(p.assets for p in q.parts)),
@@ -175,5 +268,6 @@ def exam_stats(exam: Exam) -> dict:
         "passage_linked": sum(1 for q in qs if q.passage_id),
         "sections": len(exam.sections),
         "computed_total_marks": computed_total,
+        "section_marks": section_marks(exam),
         "issue_counts": dict(issue_counts.most_common()),
     }

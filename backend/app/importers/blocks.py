@@ -31,7 +31,8 @@ class Block:
     asset: Optional[Asset] = None
     emphasis: bool = False  # whole block is highlighted/bold (possible answer marker)
     ocr_confidence: Optional[float] = None
-    style: str = ""
+    style: str = ""  # PDF layout role: "qnum" (question-number cell), "group_instruction" (row spanning a question grid)
+    marks: Optional[float] = None  # marks printed in a question grid's marks column (PDF)
 
     def __post_init__(self) -> None:
         if not self.plain and self.text:

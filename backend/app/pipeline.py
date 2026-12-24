@@ -354,6 +354,14 @@ def _to_exam(exam_id: str, job: Job, fmt: str, res: ImportResult) -> Exam:
         if abs(computed - res.total_marks) > 1e-6:
             report.warnings.append(f"The paper declares {res.total_marks:g} marks but the extracted questions add up to {computed:g}; "
                                    "check the marks of each question.")
+    for s in exam.sections:  # "PART- B (5 x 14 = 70 Marks)": each section must match its own heading
+        qs = [q for q in exam.questions if q.section_id == s.id]
+        got = sum(q.marks for q in qs)
+        if s.declared_questions is not None and qs and len(qs) != s.declared_questions:
+            report.warnings.append(f"Section '{s.title[:60]}' declares {s.declared_questions} questions but {len(qs)} were extracted.")
+        if s.declared_total is not None and qs and abs(got - s.declared_total) > 1e-6:
+            report.warnings.append(f"Section '{s.title[:60]}' declares {s.declared_total:g} marks but its questions add up to {got:g} "
+                                   "(either/or alternatives count once).")
     for q in exam.questions:
         q.source.document = job.filename
         q.source.format = fmt
